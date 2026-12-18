@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [18.0.1] - 2026-12-18
+
+### Changed
+- **Live Braille Progress Spinners (`ncrush` v1.1.0)**:
+  - Replaced static startup (`Scanning RAID & SMART`) and interactive `R` full parallel SMART rescan banners with the standard 10-frame Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) paired with a compact 10-cell percentage bar and live device/array target (`lsblk & /proc/mdstat` → `SMART /dev/sdd (5/12)` → `mdadm /dev/md0`) via `run_with_spinner(..., progress=True)`.
+  - Switched parallel SMART probing to `as_completed` so progress updates the instant each physical drive responds.
+  - Animates smoothly on a TTY (`\r\033[2K` with clean `\033[2K\r\033[?25h` teardown on startup; `\033[2;1H\033[2K` inside the interactive alt screen) and automatically disables spinner ANSI output when piped or run from cron/MOTD.
+
+---
+
 ## [18.0.0] - 2026-12-18
 
 ### Added & Changed

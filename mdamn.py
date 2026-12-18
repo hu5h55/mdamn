@@ -2,10 +2,10 @@
 
 ################################################################################
 # mdamn — Linux MDADM & SMART TUI/CLI (ncrush UIUX)
-# Version: 18.0.0
+# Version: 18.0.1
 ################################################################################
 
-VERSION = "18.0.0"
+VERSION = "18.0.1"
 
 import os
 import re
@@ -19,9 +19,10 @@ import select
 import shutil
 import signal
 import textwrap
+import threading
 import subprocess
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 
 ################################################################################
@@ -64,6 +65,7 @@ DIM       = '\033[2m'
 RESET     = '\033[0m'
 
 ANSI_RE   = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
+SPINNER_FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
 
 
 def _parse_osc11_lum(resp):
@@ -168,6 +170,35 @@ def vis_len(s):
     return sum(char_width(c) for c in ANSI_RE.sub('', s))
 
 
+def truncate_ansi(text, max_w):
+    if max_w <= 0:
+        return ''
+    if vis_len(text) <= max_w:
+        return text
+    limit = max(0, max_w - 2) if max_w >= 4 else max_w
+    out, vis, pos, done = [], 0, 0, False
+    for m in ANSI_RE.finditer(text):
+        for ch in text[pos:m.start()]:
+            cw = char_width(ch)
+            if vis + cw > limit:
+                done = True
+                break
+            out.append(ch)
+            vis += cw
+        if done:
+            break
+        out.append(m.group(0))
+        pos = m.end()
+    if not done:
+        for ch in text[pos:]:
+            cw = char_width(ch)
+            if vis + cw > limit:
+                break
+            out.append(ch)
+            vis += cw
+    return ''.join(out) + (f'{GRAY}..{RESET}' if max_w >= 4 else RESET)
+
+
 def ncrush_sig(t=None, animated=True):
     """Signature ncrush bottom-right ⬡/⬢ marker (border-toned nhex.c sigmoid pulse)."""
     if not animated:
@@ -188,6 +219,84 @@ def find_ncrush_marker(visible_lines):
             if pos != -1:
                 return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
     return None
+
+
+def run_with_spinner(label, fn, *args, color=None, clear_screen=False, enabled=True, progress=False, **kwargs):
+    """Run blocking `fn(*args, **kwargs)` with a live Braille spinner, percentage bar & active phase."""
+    if not enabled or not sys.stdout.isatty():
+        return fn(*args, **kwargs)
+
+    if color is None:
+        color = CYAN
+
+    state = {'pct': None, 'detail': ''}
+    state_lock = threading.Lock()
+    result, err = [None], [None]
+    finished = threading.Event()
+
+    def _report(pct=None, detail=None, done=None, total=None):
+        with state_lock:
+            if done is not None and total:
+                pct = int(round((done / total) * 100))
+            if pct is not None:
+                state['pct'] = max(0, min(100, int(pct)))
+            if detail is not None:
+                state['detail'] = str(detail)
+
+    call_kwargs = dict(kwargs)
+    if progress:
+        call_kwargs['on_progress'] = _report
+
+    def _worker():
+        try:
+            result[0] = fn(*args, **call_kwargs)
+        except BaseException as exc:
+            err[0] = exc
+        finally:
+            finished.set()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+    if clear_screen:
+        sys.stdout.write('\033[H\033[J')
+    else:
+        sys.stdout.write('\033[?25l')
+
+    idx = 0
+    try:
+        while True:
+            frame = SPINNER_FRAMES[idx % len(SPINNER_FRAMES)]
+            with state_lock:
+                cur_pct = state['pct']
+                cur_detail = state['detail']
+            cols = shutil.get_terminal_size((80, 24)).columns
+            bar_part = ''
+            if cur_pct is not None:
+                if cols >= 72:
+                    filled = int(round((cur_pct / 100.0) * 10))
+                    bar_part = f'  {color}{"█" * filled}{DARK_GRAY}{"░" * (10 - filled)}{RESET} {WHITE}{cur_pct:3d}%{RESET}'
+                else:
+                    bar_part = f'  {WHITE}{cur_pct:3d}%{RESET}'
+            detail_part = f'  {GRAY}· {cur_detail}{RESET}' if cur_detail else ''
+            if clear_screen:
+                raw_line = f'  {color}{BOLD}{frame} {label}{RESET}{bar_part}{detail_part}'
+                sys.stdout.write(f'\033[2;1H\033[2K{truncate_ansi(raw_line, max(20, cols - 1))}')
+            else:
+                raw_line = f'  {color}{BOLD}{frame}{RESET} {label}{bar_part}{detail_part}'
+                sys.stdout.write(f'\r\033[2K{truncate_ansi(raw_line, max(20, cols - 1))}')
+            sys.stdout.flush()
+            if finished.wait(0.08):
+                break
+            idx += 1
+    finally:
+        if not clear_screen:
+            sys.stdout.write('\033[2K\r\033[?25h')
+            sys.stdout.flush()
+
+    if err[0] is not None:
+        raise err[0]
+    return result[0]
 
 
 def fade_line(s):
@@ -984,7 +1093,9 @@ def parse_raid_summary(md, md_info, df_out):
     }
 
 
-def collect_full_telemetry():
+def collect_full_telemetry(on_progress=None):
+    if on_progress:
+        on_progress(pct=8, detail='lsblk & /proc/mdstat')
     df_out     = run('df -hPT 2>/dev/null')
     lsblk_map  = get_lsblk_map()
     all_devs   = get_all_devs(lsblk_map)
@@ -993,15 +1104,32 @@ def collect_full_telemetry():
 
     all_disk_objs = get_disks_from_lsblk(lsblk_map, all_devs)
     unique_devs   = sorted({d['dev'] for d in all_disk_objs})
+    total_steps   = max(1, len(unique_devs) + len(raids))
+    done_steps    = 0
     smart_cache   = {}
     if unique_devs:
+        if on_progress:
+            on_progress(pct=15, detail=f'SMART ({len(unique_devs)} drives)')
+        done_drives = 0
         with ThreadPoolExecutor(max_workers=min(16, len(unique_devs))) as pool:
-            for dev, s_info in zip(unique_devs, pool.map(get_smart_info, unique_devs)):
-                smart_cache[dev] = s_info
+            fmap = {pool.submit(get_smart_info, dev): dev for dev in unique_devs}
+            for fut in as_completed(fmap):
+                dev = fmap[fut]
+                smart_cache[dev] = fut.result()
+                done_drives += 1
+                done_steps += 1
+                if on_progress:
+                    on_progress(
+                        pct=15 + int((done_steps / total_steps) * 80),
+                        detail=f'SMART {dev} ({done_drives}/{len(unique_devs)})',
+                    )
 
     raid_list = []
     for md in raids:
+        if on_progress:
+            on_progress(pct=15 + int((done_steps / total_steps) * 80), detail=f'mdadm {md}')
         md_info = run(f'mdadm --detail {md} 2>/dev/null')
+        done_steps += 1
         if not md_info.strip():
             continue
 
@@ -1053,6 +1181,9 @@ def collect_full_telemetry():
                 'md_state':   '',
                 'lsblk':      lsblk_map.get(d['dev'], {}),
             })
+
+    if on_progress:
+        on_progress(pct=100, detail='ready')
 
     return {
         'raids':      raid_list,
@@ -2625,9 +2756,12 @@ def run_interactive(telemetry):
                 refresh_raid_fast(telemetry)
                 status_msg = (True, "Refreshed live RAID telemetry.")
             elif key == 'R':
-                sys.stdout.write(f'\033[H\n  {CYAN}{BOLD}Rescanning SMART attributes in parallel across all drives...{RESET}\033[J')
-                sys.stdout.flush()
-                telemetry  = collect_full_telemetry()
+                telemetry = run_with_spinner(
+                    'Rescanning SMART & RAID',
+                    collect_full_telemetry,
+                    clear_screen=True,
+                    progress=True,
+                )
                 status_msg = (True, "Completed full parallel SMART & RAID hardware rescan.")
 
     finally:
@@ -2714,11 +2848,12 @@ def main():
         or not sys.stdout.isatty()
     )
 
-    if not static_mode:
-        sys.stdout.write(f'\n  {CYAN}Scanning RAID arrays and drive SMART telemetry...{RESET}\r')
-        sys.stdout.flush()
-
-    telemetry = collect_full_telemetry()
+    telemetry = run_with_spinner(
+        'Scanning RAID & SMART',
+        collect_full_telemetry,
+        clear_screen=False,
+        progress=True,
+    )
 
     if static_mode:
         render_static(telemetry)
