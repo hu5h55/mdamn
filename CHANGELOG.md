@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [18.0.0] - 2026-12-18
+
+### Added & Changed
+- **Progressive Drill-Down TUI Architecture (`L0 → L1 → L2`)**:
+  - Upgraded from flat overview/modals to full rounded box-drawing `duf`-style progressive drill-down: **L0 Overview** (RAID array cards + standalone disk card) → **L1 Focused Array / Drive Inspector** (reduces away unrelated cards, showing live scrub telemetry, sector bookmarks, and selectable SMART attributes) → **L2 Action Checkpoint / SMART Attribute Deep-Dive** (reduces away L1 menus to show only the focused summary and confirmation/explanation box).
+  - Added live breadcrumb bar (`Overview ❯ /dev/mdX ❯ Action`) and responsive `render_junction_line` / `render_grid_row` / `render_full_span_row` grid primitives with East-Asian display-width safety (`char_width`).
+- **`ncrush` UI/UX Standard Adoption**:
+  - Added automatic light/dark terminal adaptation via live OSC 11 background luminance detection (`\033]11;?\007` on `stderr`/`/dev/tty`, with `COLORFGBG` fallback) and native default foreground (`\033[39m`) so colors stay legible on both white and dark terminals without a theme selector.
+  - Embedded the signature border-toned `⬡`/`⬢` marker in the bottom-right box border (`╰───⬡─╯`) of Overview, Focused RAID/Drive, and L2 Checkpoint boxes, breathing smoothly via surgical 1-cell ANSI updates (`read_key_pulsed`) at ~16 fps in interactive mode and subtly static in `--static`/piped mode.
+  - Bound `b` / `B` to step back up one level across all L1 and L2 views.
+
+---
+
 ## [17.0.0] - 2026-11-02
 
 ### Changed

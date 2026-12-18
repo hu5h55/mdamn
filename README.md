@@ -1,18 +1,20 @@
 # `mdamn`
 
-![Version](https://img.shields.io/badge/version-17.0.0-blue.svg)
+![Version](https://img.shields.io/badge/version-18.0.0-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
-**`mdamn`** is a single-file, zero-dependency Linux `mdadm` & SMART interactive TUI and static CLI monitor.
+**`mdamn`** is a single-file, zero-dependency Linux `mdadm` & SMART interactive TUI and static CLI monitor powered by the [`ncrush`](https://github.com/hu5h55/ncrush) terminal UI/UX standard.
 
 ---
 
 ## Features
 
-- **Interactive Arrow-Key TUI & Static CLI (`--static`)**:
-  - Navigate between `mdadm` arrays and physical drives (`↑`/`↓` or `k`/`j`).
-  - Auto-falls back to static output when piped or executed from cron/MOTD scripts.
+- **Progressive Drill-Down TUI & Adaptive Light/Dark Theme (`ncrush`)**:
+  - Rounded box-drawing cards with **Level 0 Overview → Level 1 Focused Array/Drive → Level 2 Action Checkpoint / SMART Deep-Dive** (reducing sibling clutter on drill-down; `b`/`Esc`/`Backspace`/`←` steps back up).
+  - Auto-detects light vs. dark terminal backgrounds via live OSC 11 queries (with `COLORFGBG` fallback and native `\033[39m` foreground) — zero theme selector needed.
+  - Embeds the subtle border-toned breathing `⬡`/`⬢` [`ncrush`](https://github.com/hu5h55/ncrush) signature in the bottom-right corner (`╰───⬡─╯`).
+  - Auto-falls back to static output (`--static`) when piped or executed from cron/MOTD scripts.
 - **Live Kernel Telemetry (`/sys/block/mdX/md/` & `/proc/mdstat`)**:
   - Real-time array state, RAID level, active/failed/spare counters, mismatch counts, sector progress, and scrub speed.
   - Live 2-second `/sys/block/mdX/md/` refresh loop without waking spun-down drives or re-running heavy SMART scans.

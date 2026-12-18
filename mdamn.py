@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 
 ################################################################################
-# mdamn — Linux MDADM & SMART TUI/CLI
-# Version: 17.0.0
+# mdamn — Linux MDADM & SMART TUI/CLI (ncrush UIUX)
+# Version: 18.0.0
 ################################################################################
 
-VERSION = "17.0.0"
+VERSION = "18.0.0"
 
 import os
 import re
 import sys
 import json
+import math
 import time
 import tty
 import termios
@@ -19,22 +20,45 @@ import shutil
 import signal
 import textwrap
 import subprocess
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 ################################################################################
-# Colors & Styling
+# Colors & Styling (ncrush adaptive dark/light palette — zero theme selector)
 ################################################################################
 
-RED       = '\033[38;5;203m'
-GREEN     = '\033[38;5;150m'
-YELLOW    = '\033[38;5;221m'
-BLUE      = '\033[38;5;111m'
-CYAN      = '\033[38;5;117m'
-MAGENTA   = '\033[38;5;183m'
-GRAY      = '\033[38;5;245m'
-DARK_GRAY = '\033[38;5;238m'
-WHITE     = '\033[38;5;255m'
-BG_SEL    = '\033[48;5;236m'
+THEME_DARK = {
+    'RED':       '\033[38;5;203m',
+    'GREEN':     '\033[38;5;150m',
+    'YELLOW':    '\033[38;5;221m',
+    'BLUE':      '\033[38;5;111m',
+    'CYAN':      '\033[38;5;117m',
+    'MAGENTA':   '\033[38;5;183m',
+    'GRAY':      '\033[38;5;245m',
+    'DARK_GRAY': '\033[38;5;238m',
+    'WHITE':     '\033[39m',
+    'BG_SEL':    '\033[48;5;236m',
+    'SIG_LO':    28,
+    'SIG_HI':    78,
+}
+THEME_LIGHT = {
+    'RED':       '\033[38;5;160m',
+    'GREEN':     '\033[38;5;28m',
+    'YELLOW':    '\033[38;5;136m',
+    'BLUE':      '\033[38;5;25m',
+    'CYAN':      '\033[38;5;31m',
+    'MAGENTA':   '\033[38;5;127m',
+    'GRAY':      '\033[38;5;242m',
+    'DARK_GRAY': '\033[38;5;250m',
+    'WHITE':     '\033[39m',
+    'BG_SEL':    '\033[48;5;254m',
+    'SIG_LO':    232,
+    'SIG_HI':    168,
+}
+
+RED = GREEN = YELLOW = BLUE = CYAN = MAGENTA = GRAY = DARK_GRAY = WHITE = BG_SEL = ''
+SIG_LO, SIG_HI = 28, 78
 BOLD      = '\033[1m'
 DIM       = '\033[2m'
 RESET     = '\033[0m'
@@ -42,20 +66,242 @@ RESET     = '\033[0m'
 ANSI_RE   = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 
 
+def _parse_osc11_lum(resp):
+    m = re.search(r'rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)', resp)
+    if not m:
+        return None
+    r, g, b = (int(ch, 16) / max(1, (16 ** len(ch)) - 1) for ch in m.groups())
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def detect_terminal_theme(timeout=0.12):
+    """Auto-detect light vs dark terminal via live OSC 11 query with COLORFGBG fallback."""
+    if os.environ.get('TERM', '') not in ('', 'dumb'):
+        in_fd = out_fd = None
+        close_fd = False
+        try:
+            if sys.stdin.isatty() and sys.stderr.isatty():
+                in_fd, out_fd = sys.stdin.fileno(), sys.stderr.fileno()
+            else:
+                in_fd = out_fd = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
+                close_fd = True
+        except OSError:
+            in_fd = None
+
+        if in_fd is not None:
+            old = None
+            try:
+                old = termios.tcgetattr(in_fd)
+                new = termios.tcgetattr(in_fd)
+                new[3] &= ~(termios.ECHO | termios.ICANON)
+                new[6][termios.VMIN] = 0
+                new[6][termios.VTIME] = 0
+                termios.tcsetattr(in_fd, termios.TCSANOW, new)
+                os.write(out_fd, b'\033]11;?\007')
+                buf = bytearray()
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    rem = deadline - time.monotonic()
+                    if not select.select([in_fd], [], [], min(0.02, max(0.001, rem)))[0]:
+                        if buf and (b'\007' in buf or b'\033\\' in buf):
+                            break
+                        continue
+                    chunk = os.read(in_fd, 256)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b'\007' in buf or b'\033\\' in buf:
+                        break
+                lum = _parse_osc11_lum(buf.decode('ascii', errors='ignore'))
+                if lum is not None:
+                    return 'light' if lum >= 0.5 else 'dark'
+            except Exception:
+                pass
+            finally:
+                if old is not None:
+                    try:
+                        termios.tcsetattr(in_fd, termios.TCSANOW, old)
+                    except Exception:
+                        pass
+                if close_fd:
+                    try:
+                        os.close(in_fd)
+                    except OSError:
+                        pass
+
+    fgbg = os.environ.get('COLORFGBG', '')
+    if ';' in fgbg:
+        try:
+            bg = int(fgbg.rsplit(';', 1)[-1])
+            if bg in (7, 15) or (244 <= bg <= 255):
+                return 'light'
+        except ValueError:
+            pass
+    return 'dark'
+
+
+def apply_ncrush_theme(mode=None):
+    global RED, GREEN, YELLOW, BLUE, CYAN, MAGENTA, GRAY, DARK_GRAY, WHITE, BG_SEL, SIG_LO, SIG_HI
+    chosen = mode if mode in ('dark', 'light') else detect_terminal_theme()
+    pal = THEME_LIGHT if chosen == 'light' else THEME_DARK
+    RED, GREEN, YELLOW = pal['RED'], pal['GREEN'], pal['YELLOW']
+    BLUE, CYAN, MAGENTA = pal['BLUE'], pal['CYAN'], pal['MAGENTA']
+    GRAY, DARK_GRAY, WHITE, BG_SEL = pal['GRAY'], pal['DARK_GRAY'], pal['WHITE'], pal['BG_SEL']
+    SIG_LO, SIG_HI = pal['SIG_LO'], pal['SIG_HI']
+    return chosen
+
+
+apply_ncrush_theme('dark')
+
+
 def strip_ansi(s):
     return ANSI_RE.sub('', s)
 
 
+def char_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
 def vis_len(s):
-    return len(ANSI_RE.sub('', s))
+    return sum(char_width(c) for c in ANSI_RE.sub('', s))
+
+
+def ncrush_sig(t=None, animated=True):
+    """Signature ncrush bottom-right ⬡/⬢ marker (border-toned nhex.c sigmoid pulse)."""
+    if not animated:
+        return f'{DARK_GRAY}⬡{RESET}'
+    if t is None:
+        t = -time.monotonic() * 3.0
+    s = math.sin(t)
+    v = max(0, min(255, int(SIG_LO + (SIG_HI - SIG_LO) / (1.0 + math.exp(-5.0 * s)))))
+    return f'\033[38;2;{v};{v};{v}m{"⬢" if s > 0 else "⬡"}{RESET}'
+
+
+def find_ncrush_marker(visible_lines):
+    """Return 1-based (row, col) of the last visible ⬡/⬢ border marker, or None."""
+    for r_idx in range(len(visible_lines) - 1, -1, -1):
+        plain = ANSI_RE.sub('', visible_lines[r_idx])
+        for ch in ('⬡', '⬢'):
+            pos = plain.rfind(ch)
+            if pos != -1:
+                return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
+    return None
 
 
 def fade_line(s):
     return f'{DARK_GRAY}{ANSI_RE.sub("", s)}{RESET}'
 
 
-def make_box(indent, title_str, body_lines, target_outer_w=0, border_col=DARK_GRAY):
+def pad_cell(s, width, align='left', bg=''):
+    vlen = vis_len(s)
+    pad = max(0, width - vlen)
+    if bg:
+        s = s.replace(RESET, RESET + bg)
+    if align == 'right':
+        return f'{bg}{" " * pad}{s}{RESET if bg else ""}'
+    elif align == 'center':
+        lp = pad // 2
+        rp = pad - lp
+        return f'{bg}{" " * lp}{s}{" " * rp}{RESET if bg else ""}'
+    return f'{bg}{s}{" " * pad}{RESET if bg else ""}'
+
+
+def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='─', col=None, indent='', sig=False, sig_animated=False):
+    """
+    Build a horizontal box border line that cleanly merges/splits vertical column boundaries
+    between a table section above (left_widths) and a table section below (right_widths).
+    """
+    if col is None:
+        col = DARK_GRAY
+    top_cuts = set()
+    pos = 0
+    for w in left_widths[:-1]:
+        pos += w + 2
+        top_cuts.add(pos)
+        pos += 1
+
+    bot_cuts = set()
+    pos = 0
+    for w in right_widths[:-1]:
+        pos += w + 2
+        bot_cuts.add(pos)
+        pos += 1
+
+    total_inner = sum(left_widths) + 2 * len(left_widths) + max(0, len(left_widths) - 1) if left_widths else (
+        sum(right_widths) + 2 * len(right_widths) + max(0, len(right_widths) - 1)
+    )
+
+    chars = []
+    for i in range(total_inner):
+        in_t = i in top_cuts
+        in_b = i in bot_cuts
+        if in_t and in_b:
+            chars.append('┼')
+        elif in_t:
+            chars.append('┴')
+        elif in_b:
+            chars.append('┬')
+        else:
+            chars.append(fill_ch)
+    if sig and len(chars) >= 3 and chars[-2] == fill_ch:
+        body = f'{"".join(chars[:-2])}{RESET}{ncrush_sig(animated=sig_animated)}{col}{chars[-1]}'
+    else:
+        body = ''.join(chars)
+    return f'{indent}{col}{left_ch}{body}{right_ch}{RESET}'
+
+
+def render_grid_row(cells, widths, aligns=None, col=None, indent='', selected=False, hint=''):
+    """Render a single row inside a duf-style grid table."""
+    if col is None:
+        col = DARK_GRAY
+    if aligns is None:
+        aligns = ['left'] * len(cells)
+    bg = BG_SEL if selected else ''
+    sep = f'{RESET}{bg}{col}│{RESET}{bg}' if selected else f'{col}│{RESET}'
+    rendered_cells = []
+    for c, w, al in zip(cells, widths, aligns):
+        c_str = pad_cell(c, w, al, bg=bg)
+        rendered_cells.append(f'{bg} {c_str} {RESET if bg else ""}')
+    inner = sep.join(rendered_cells)
+    suffix = f' {hint}' if hint else ''
+    return f'{indent}{col}│{RESET}{inner}{col}│{RESET}{suffix}'
+
+
+def render_full_span_row(text, total_inner_w, col=None, indent='', bg=''):
+    """Render a full-width spanned row inside a duf box (│ text ... │), truncating if longer than inner width."""
+    if col is None:
+        col = DARK_GRAY
+    content_w = max(0, total_inner_w - 2)
+    if vis_len(text) > content_w:
+        out = []
+        vis = 0
+        pos = 0
+        for m in ANSI_RE.finditer(text):
+            chunk = text[pos:m.start()]
+            for ch in chunk:
+                if vis >= content_w - 2:
+                    break
+                out.append(ch)
+                vis += 1
+            out.append(m.group(0))
+            pos = m.end()
+        if vis < content_w - 2:
+            for ch in text[pos:]:
+                if vis >= content_w - 2:
+                    break
+                out.append(ch)
+                vis += 1
+        text = ''.join(out) + f'{GRAY}..{RESET}'
+    padded = pad_cell(text, content_w, 'left', bg=bg)
+    return f'{indent}{col}│{RESET}{bg} {padded} {RESET if bg else ""}{col}│{RESET}'
+
+
+def make_box(indent, title_str, body_lines, target_outer_w=0, border_col=None, sig=False, sig_animated=False):
     """Render a closed rounded box (╭─── title ───╮ ... ╰────╯) with exact right-edge alignment."""
+    if border_col is None:
+        border_col = DARK_GRAY
     title_vlen = vis_len(title_str)
     max_body   = max((vis_len(ln) for ln in body_lines if ln != 'SEP'), default=0)
     min_inner  = max(0, target_outer_w - len(indent) - 2)
@@ -69,7 +315,11 @@ def make_box(indent, title_str, body_lines, target_outer_w=0, border_col=DARK_GR
         else:
             pad = max(0, inner_w - 2 - vis_len(ln))
             out.append(f'{indent}{border_col}│{RESET} {ln}{" " * pad} {border_col}│{RESET}')
-    out.append(f'{indent}{border_col}╰{"─" * inner_w}╯{RESET}')
+    if sig and inner_w >= 3:
+        bot = f'{"─" * (inner_w - 2)}{RESET}{ncrush_sig(animated=sig_animated)}{border_col}─'
+    else:
+        bot = '─' * inner_w
+    out.append(f'{indent}{border_col}╰{bot}╯{RESET}')
     return out
 
 
@@ -104,10 +354,10 @@ def kb_to_human(kb):
     except (ValueError, TypeError):
         return '?'
     if kb > 1073741824:
-        return f'{kb / 1073741824:.2f} TiB'
+        return f'{kb / 1073741824:.1f}T'
     elif kb > 1048576:
-        return f'{kb / 1048576:.2f} GiB'
-    return f'{kb / 1024:.2f} MiB'
+        return f'{kb / 1048576:.1f}G'
+    return f'{kb / 1024:.1f}M'
 
 
 def usage_bar(pct, width=10, fill_col=None):
@@ -116,7 +366,7 @@ def usage_bar(pct, width=10, fill_col=None):
     empty = width - fill
     if fill_col is None:
         fill_col = RED if pct > 80 else YELLOW if pct > 60 else GREEN
-    return f'{fill_col}{"▰" * fill}{GRAY}{"▱" * empty}{RESET}'
+    return f'{GRAY}[{RESET}{fill_col}{"#" * fill}{DARK_GRAY}{"." * empty}{GRAY}]{RESET}'
 
 
 def check_privileges():
@@ -155,15 +405,15 @@ def check_privileges():
 
 
 def check_deps():
-    for cmd in ('mdadm', 'parted', 'smartctl', 'lsblk'):
+    for cmd in ('mdadm', 'smartctl', 'lsblk'):
         if not shutil.which(cmd):
             print(f'{RED}ERROR: Missing system dependency: {cmd}{RESET}', file=sys.stderr)
-            print(f'Install with: {WHITE}sudo apt install -y mdadm parted smartmontools util-linux{RESET}', file=sys.stderr)
+            print(f'Install with: {WHITE}sudo apt install -y mdadm smartmontools util-linux{RESET}', file=sys.stderr)
             sys.exit(1)
 
 
 ################################################################################
-# RAID Control Actions (Pause / Resume / Full Check / Speed)
+# RAID & Disk Control Actions
 ################################################################################
 
 def get_md_sysfs_dir(md):
@@ -192,7 +442,7 @@ def get_md_sync_telemetry(md):
         comp_kb = int(comp_size_raw)
     except ValueError:
         comp_kb = 0
-    total_sectors = comp_kb * 2  # 512-byte sectors per component
+    total_sectors = comp_kb * 2
 
     try:
         sync_min = int(sync_min_raw)
@@ -224,7 +474,6 @@ def get_md_sync_telemetry(md):
 
     pct = (cur_sectors / total_sectors * 100.0) if total_sectors > 0 else 0.0
 
-    # Parse /proc/mdstat for finish ETA and speed fallback
     mdstat_op     = None
     mdstat_pct    = None
     mdstat_finish = None
@@ -273,7 +522,6 @@ def get_md_sync_telemetry(md):
 
 
 def action_pause_check(md):
-    """Pause an active RAID check/scrub and preserve current sector offset in sync_min."""
     sys_dir = get_md_sysfs_dir(md)
     tel     = get_md_sync_telemetry(md)
 
@@ -298,7 +546,6 @@ def action_pause_check(md):
 
 
 def action_resume_check(md):
-    """Resume RAID check from current sync_min offset (or start if sync_min == 0)."""
     sys_dir = get_md_sysfs_dir(md)
     tel     = get_md_sync_telemetry(md)
 
@@ -310,7 +557,6 @@ def action_resume_check(md):
             write_sysfs(f'{sys_dir}/sync_max', 'max')
         write_sysfs(f'{sys_dir}/sync_action', 'check')
         time.sleep(0.15)
-        tel_after = get_md_sync_telemetry(md)
         if tel['sync_min'] > 0:
             return True, (
                 f"{md}: Resumed check from {tel['pct']:.1f}% "
@@ -322,7 +568,6 @@ def action_resume_check(md):
 
 
 def action_start_full_check(md):
-    """Reset sync_min to 0 and start a full parity check from the beginning."""
     sys_dir = get_md_sysfs_dir(md)
     tel     = get_md_sync_telemetry(md)
 
@@ -340,7 +585,6 @@ def action_start_full_check(md):
 
 
 def action_stop_reset_check(md):
-    """Stop any active check and reset sync_min to 0."""
     sys_dir = get_md_sysfs_dir(md)
     try:
         write_sysfs(f'{sys_dir}/sync_action', 'idle')
@@ -352,7 +596,6 @@ def action_stop_reset_check(md):
 
 
 def action_start_repair(md):
-    """Start a repair scrub on the array."""
     sys_dir = get_md_sysfs_dir(md)
     tel     = get_md_sync_telemetry(md)
     try:
@@ -367,7 +610,6 @@ def action_start_repair(md):
 
 
 def action_set_speed(md, min_kb, max_kb, label):
-    """Set sync_speed_min and sync_speed_max on the array."""
     sys_dir = get_md_sysfs_dir(md)
     try:
         write_sysfs(f'{sys_dir}/sync_speed_min', str(min_kb))
@@ -377,8 +619,23 @@ def action_set_speed(md, min_kb, max_kb, label):
         return False, f"{md}: Failed to set speed limits: {e}"
 
 
+def action_disk_selftest(dev, test_type):
+    """Trigger a SMART background self-test (short, long, or X to abort)."""
+    cmd = f'smartctl -X {dev}' if test_type == 'abort' else f'smartctl -t {test_type} {dev}'
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 or 'Testing has begun' in r.stdout or 'aborted' in r.stdout.lower():
+            if test_type == 'abort':
+                return True, f"{dev}: Aborted running SMART self-test."
+            return True, f"{dev}: Started SMART {test_type} background self-test."
+        err = (r.stdout + ' ' + r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr) else 'smartctl error'
+        return False, f"{dev}: SMART command returned: {err[:60]}"
+    except Exception as e:
+        return False, f"{dev}: Failed to run smartctl: {e}"
+
+
 ################################################################################
-# Info Gathering
+# Info Gathering (Generic Hardware Discovery + Parallel SMART)
 ################################################################################
 
 def format_eta(min_str):
@@ -407,29 +664,35 @@ def get_raids():
                 raids.append('/dev/' + line.split(':')[0].strip())
     except OSError:
         pass
-    return raids
+    return sorted(raids)
 
 
-def get_all_devs(parted_out):
-    """Only return physical block devices from parted Disk lines — no md, no mapper."""
+def strip_partition_suffix(dev):
+    if re.match(r'^/dev/(nvme\d+n\d+|mmcblk\d+|loop\d+)p\d+$', dev):
+        return re.sub(r'p\d+$', '', dev)
+    return re.sub(r'\d+$', '', dev)
+
+
+def get_all_devs(lsblk_map):
     devs = []
-    for line in parted_out.splitlines():
-        m = re.match(r'^Disk\s+(/dev/(?!md|mapper)[^:\s]+):', line)
-        if m:
-            devs.append(m.group(1))
+    for dev, blk in sorted(lsblk_map.items()):
+        if blk.get('type') == 'disk' and not re.match(r'^/dev/(md|mapper|loop|zram|ram|dm-)', dev):
+            devs.append(dev)
     return devs
 
 
 def get_disk_type(dev):
+    base = os.path.basename(dev)
+    if base.startswith('nvme'):
+        return 'NVMe'
     try:
-        rot = open(f'/sys/block/{os.path.basename(dev)}/queue/rotational').read().strip()
+        rot = open(f'/sys/block/{base}/queue/rotational').read().strip()
         return 'HDD' if rot == '1' else 'SSD'
     except OSError:
         return 'UNK'
 
 
 def get_lsblk_map():
-    """Return mapping of '/dev/sdX' -> lsblk dict with partitions, mounts, transport."""
     out = run('lsblk -J -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,SERIAL,REV,ROTA,TRAN 2>/dev/null')
     dev_map = {}
     try:
@@ -443,35 +706,24 @@ def get_lsblk_map():
     return dev_map
 
 
-def get_disks_from_parted(parted_out, filter_devs):
-    """
-    Parse parted -l output into list of dicts: {model, dev, size, type}.
-    Matches by base device name (trailing digits stripped) so /dev/sdb1 -> /dev/sdb.
-    """
+def get_disks_from_lsblk(lsblk_map, filter_devs):
     disks      = []
-    model      = None
-    filter_set = {re.sub(r'\d+$', '', d) for d in filter_devs}
+    filter_set = {strip_partition_suffix(d) for d in filter_devs}
 
-    for line in parted_out.splitlines():
-        if re.search(r'Warning|Error|read-only', line):
+    for dev in sorted(filter_set):
+        blk = lsblk_map.get(dev)
+        if not blk:
             continue
-        m = re.match(r'^Model:\s+(.+)', line)
-        if m:
-            raw   = re.sub(r'\s*\(.*?\)\s*$', '', m.group(1)).strip()
-            model = re.sub(r'\s+', '-', raw)
-            continue
-        m = re.match(r'^Disk\s+(/dev/\S+?):\s+(\S+)', line)
-        if m and model:
-            dev  = m.group(1).rstrip(':')
-            size = m.group(2)
-            if dev in filter_set:
-                disks.append({
-                    'model': model,
-                    'dev':   dev,
-                    'size':  size,
-                    'type':  get_disk_type(dev),
-                })
-            model = None
+        raw_model = (blk.get('model') or 'Unknown').strip()
+        raw_model = re.sub(r'^(ATA|NVMe|SCSI|General)\s+', '', raw_model, flags=re.I).strip()
+        model     = re.sub(r'\s+', ' ', raw_model) or 'Unknown'
+        size      = (blk.get('size') or '?').strip()
+        disks.append({
+            'model': model,
+            'dev':   dev,
+            'size':  size,
+            'type':  get_disk_type(dev),
+        })
 
     return disks
 
@@ -503,9 +755,6 @@ def get_smart_info(dev):
     for line in out.splitlines():
         s = line.strip()
         f = s.split()
-        def col(n):
-            try: return f[n]
-            except IndexError: return ''
 
         if line.startswith('Serial Number:') and info['serial'] == 'UNK':
             info['serial'] = line.split(':', 1)[1].strip()
@@ -524,7 +773,6 @@ def get_smart_info(dev):
         elif line.startswith('SMART Health Status:'):
             info['health'] = line.split(':', 1)[1].strip()
 
-        # Parse SMART attribute table rows: ID# ATTRIBUTE_NAME FLAG VALUE WORST THRESH TYPE UPDATED WHEN_FAILED RAW_VALUE
         if len(f) >= 10 and f[0].isdigit() and re.match(r'^0x[0-9a-fA-F]+$', f[2]):
             attr_id   = int(f[0])
             attr_name = f[1]
@@ -536,12 +784,12 @@ def get_smart_info(dev):
             raw_int   = int(raw_int_m.group(1)) if raw_int_m else 0
 
             info['attrs'].append({
-                'id':     attr_id,
-                'name':   attr_name,
-                'value':  val,
-                'worst':  worst,
-                'thresh': thresh,
-                'raw':    raw_str,
+                'id':      attr_id,
+                'name':    attr_name,
+                'value':   val,
+                'worst':   worst,
+                'thresh':  thresh,
+                'raw':     raw_str,
                 'raw_int': raw_int,
             })
 
@@ -566,16 +814,21 @@ def get_smart_info(dev):
             elif 'udma_crc_error_count' in al:
                 info['udma_crc'] = raw_int
 
-        # Fallback for NVMe / non-standard output lines
         if re.search(r'Power On Hours', line, re.I) and not info['poh']:
-            try: info['poh'] = int(f[-1].replace(',', ''))
-            except ValueError: pass
+            try:
+                info['poh'] = int(re.sub(r'[^\d]', '', f[-1]))
+            except ValueError:
+                pass
         elif re.search(r'^Temperature:\s+(\d+)\s+Celsius', line, re.I) and not info['temp']:
             m_t = re.search(r'(\d+)\s+Celsius', line, re.I)
             if m_t:
                 info['temp'] = int(m_t.group(1))
+        elif re.search(r'^Media and Data Integrity Errors:', line, re.I):
+            try:
+                info['uncorr'] = int(re.sub(r'[^\d]', '', f[-1]))
+            except ValueError:
+                pass
 
-        # SMART self-test log lines: "# 1  Short offline       Completed without error       00%     20142         -"
         if s.startswith('#') and len(f) >= 6 and f[1].isdigit():
             info['selftests'].append(s)
 
@@ -583,50 +836,50 @@ def get_smart_info(dev):
 
 
 def get_member_states(md_info):
-    """Return dict of {'/dev/sdX': 'active sync'} from mdadm --detail output."""
     states = {}
     for line in md_info.splitlines():
-        m = re.search(r'((?:active|spare|faulty|rebuild|resync)[^/]*)(/dev/(?!md)\S+)', line)
+        m = re.search(r'((?:active|spare|faulty|rebuild|resync|writemostly)[^/]*)(/dev/(?!md)\S+)', line)
         if m:
             state = m.group(1).strip()
             dev   = m.group(2).strip()
             states[dev] = state
-            states[re.sub(r'\d+$', '', dev)] = state
+            states[strip_partition_suffix(dev)] = state
     return states
 
 
 def filter_devs(all_devs, remove):
-    remove_bases = {re.sub(r'\d+$', '', d) for d in remove}
-    return [d for d in all_devs if re.sub(r'\d+$', '', d) not in remove_bases]
+    remove_bases = {strip_partition_suffix(d) for d in remove}
+    return [d for d in all_devs if strip_partition_suffix(d) not in remove_bases]
 
 
 def parse_df_for_md(md, df_out):
-    mount_str = ''
-    usage_str = ''
-    mount_pt  = ''
-    pct_val   = 0
-    used_str  = ''
-    tot_str   = ''
+    mount_pt  = '-'
+    pct_val   = 0.0
+    used_str  = '-'
+    avail_str = '-'
+    tot_str   = '-'
+    fstype    = '-'
     for line in df_out.splitlines():
-        if md in line:
-            parts = line.split()
-            if len(parts) >= 6:
-                mount_pt  = parts[5]
-                mount_str = f' {GRAY}({mount_pt}){RESET}'
-                pct_s     = parts[4].rstrip('%')
-                used_str  = parts[2]
-                tot_str   = parts[1]
-                if pct_s.isdigit():
-                    pct_val   = int(pct_s)
-                    usage_str = f'{usage_bar(pct_val)} {pct_val}% {GRAY}({used_str}/{tot_str}){RESET}'
+        parts = line.split()
+        if len(parts) >= 7 and (parts[0] == md or parts[0].startswith(md + 'p')):
+            fstype    = parts[1]
+            tot_str   = parts[2]
+            used_str  = parts[3]
+            avail_str = parts[4]
+            pct_s     = parts[5].rstrip('%')
+            mount_pt  = parts[6]
+            try:
+                pct_val = float(pct_s)
+            except ValueError:
+                pct_val = 0.0
             break
     return {
-        'mount_pt':  mount_pt,
-        'mount_str': mount_str,
-        'usage_str': usage_str,
-        'pct':       pct_val,
-        'used':      used_str,
-        'total':     tot_str,
+        'mount_pt': mount_pt,
+        'fstype':   fstype,
+        'pct':      pct_val,
+        'used':     used_str,
+        'avail':    avail_str,
+        'total':    tot_str,
     }
 
 
@@ -662,7 +915,7 @@ def parse_raid_summary(md, md_info, df_out):
     su = state.upper()
     if   'DEGRADED' in su: state_col, su = RED,    'DEGRADED'
     elif 'ACTIVE'   in su: state_col, su = GREEN,  'ACTIVE'
-    elif 'CLEAN'    in su: state_col, su = CYAN,   'CLEAN'
+    elif 'CLEAN'    in su: state_col, su = GREEN,  'CLEAN'
     else:                  state_col     = GRAY
 
     sync_str = ''
@@ -677,26 +930,26 @@ def parse_raid_summary(md, md_info, df_out):
         if op == 'check':
             state_col, su = CYAN, 'CHECKING'
             extra = ' · '.join(x for x in (spd_mb, eta_display) if x)
-            sync_str = f'    {GRAY}Scrub:{RESET} {usage_bar(sync_tel["pct"], 8, CYAN)} {CYAN}{pct_display}{RESET}'
+            sync_str = f'{GRAY}Scrub:{RESET} {usage_bar(sync_tel["pct"], 10, CYAN)} {CYAN}{pct_display}{RESET}'
             if extra:
                 sync_str += f' {GRAY}({extra}){RESET}'
         elif op == 'repair':
             state_col, su = YELLOW, 'REPAIRING'
             extra = ' · '.join(x for x in (spd_mb, eta_display) if x)
-            sync_str = f'    {GRAY}Repair:{RESET} {usage_bar(sync_tel["pct"], 8, YELLOW)} {YELLOW}{pct_display}{RESET}'
+            sync_str = f'{GRAY}Repair:{RESET} {usage_bar(sync_tel["pct"], 10, YELLOW)} {YELLOW}{pct_display}{RESET}'
             if extra:
                 sync_str += f' {GRAY}({extra}){RESET}'
         else:
             state_col, su = YELLOW, 'REBUILDING'
             extra = ' · '.join(x for x in (spd_mb, eta_display) if x)
-            sync_str = f'    {GRAY}Sync:{RESET} {usage_bar(sync_tel["pct"], 8, YELLOW)} {YELLOW}{pct_display}{RESET}'
+            sync_str = f'{GRAY}Sync:{RESET} {usage_bar(sync_tel["pct"], 10, YELLOW)} {YELLOW}{pct_display}{RESET}'
             if extra:
                 sync_str += f' {GRAY}({extra}){RESET}'
     elif sync_tel['is_paused']:
         state_col, su = YELLOW, 'PAUSED'
         sync_str = (
-            f'    {GRAY}Scrub:{RESET} {usage_bar(sync_tel["pct"], 8, YELLOW)} '
-            f'{YELLOW}{sync_tel["pct"]:.1f}% paused{RESET}'
+            f'{GRAY}Scrub:{RESET} {usage_bar(sync_tel["pct"], 10, YELLOW)} '
+            f'{YELLOW}{sync_tel["pct"]:.1f}% paused (sector {sync_tel["sync_min"]:,}){RESET}'
         )
 
     anomaly = (
@@ -732,13 +985,19 @@ def parse_raid_summary(md, md_info, df_out):
 
 
 def collect_full_telemetry():
-    """Gather all RAID arrays, member drives, standalone drives, and SMART attributes."""
-    parted_out = run('parted -l 2>&1')
-    df_out     = run('df -hP 2>/dev/null')
+    df_out     = run('df -hPT 2>/dev/null')
     lsblk_map  = get_lsblk_map()
-    all_devs   = get_all_devs(parted_out)
+    all_devs   = get_all_devs(lsblk_map)
     raids      = get_raids()
     non_raid   = list(all_devs)
+
+    all_disk_objs = get_disks_from_lsblk(lsblk_map, all_devs)
+    unique_devs   = sorted({d['dev'] for d in all_disk_objs})
+    smart_cache   = {}
+    if unique_devs:
+        with ThreadPoolExecutor(max_workers=min(16, len(unique_devs))) as pool:
+            for dev, s_info in zip(unique_devs, pool.map(get_smart_info, unique_devs)):
+                smart_cache[dev] = s_info
 
     raid_list = []
     for md in raids:
@@ -751,16 +1010,15 @@ def collect_full_telemetry():
         non_raid = filter_devs(non_raid, members)
 
         member_states = get_member_states(md_info)
-        disk_list     = get_disks_from_parted(parted_out, members) if members else []
+        disk_list     = get_disks_from_lsblk(lsblk_map, members) if members else []
         sys_dir       = get_md_sysfs_dir(md)
 
         enriched_disks = []
         for d in disk_list:
-            smart     = get_smart_info(d['dev'])
+            smart     = smart_cache.get(d['dev']) or get_smart_info(d['dev'])
             state_txt = member_states.get(d['dev'], '')
-            # Find exact partition member (e.g. sdc1) for sysfs slot/errors
             dev_base  = os.path.basename(d['dev'])
-            part_name = next(( os.path.basename(m) for m in members if os.path.basename(m).startswith(dev_base) ), dev_base)
+            part_name = next((os.path.basename(m) for m in members if os.path.basename(m).startswith(dev_base)), dev_base)
             slot_raw  = read_sysfs(f'{sys_dir}/dev-{part_name}/slot', '-')
             err_raw   = read_sysfs(f'{sys_dir}/dev-{part_name}/errors', '0')
             st_sysfs  = read_sysfs(f'{sys_dir}/dev-{part_name}/state', '')
@@ -782,8 +1040,8 @@ def collect_full_telemetry():
 
     standalone_disks = []
     if non_raid:
-        for d in get_disks_from_parted(parted_out, non_raid):
-            smart = get_smart_info(d['dev'])
+        for d in get_disks_from_lsblk(lsblk_map, non_raid):
+            smart = smart_cache.get(d['dev']) or get_smart_info(d['dev'])
             standalone_disks.append({
                 **d,
                 'smart':      smart,
@@ -805,8 +1063,7 @@ def collect_full_telemetry():
 
 
 def refresh_raid_fast(telemetry):
-    """Fast (<5ms) refresh of RAID sync/scrub progress without re-running smartctl."""
-    df_out = telemetry.get('df_out') or run('df -hP 2>/dev/null')
+    df_out = telemetry.get('df_out') or run('df -hPT 2>/dev/null')
     for i, r in enumerate(telemetry['raids']):
         md      = r['md']
         md_info = r['md_info']
@@ -816,13 +1073,31 @@ def refresh_raid_fast(telemetry):
     telemetry['updated_at'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def find_disk_obj(telemetry, dev_id):
+    for r in telemetry['raids']:
+        for d in r['disks']:
+            if d['dev'] == dev_id:
+                return d
+    for d in telemetry['standalone']:
+        if d['dev'] == dev_id:
+            return d
+    return None
+
+
+def find_raid_obj(telemetry, md_id):
+    for r in telemetry['raids']:
+        if r['md'] == md_id:
+            return r
+    return None
+
+
 ################################################################################
-# Formatting & Static Rendering
+# duf-Style Table Layout & Formatting Engine
 ################################################################################
 
 def fmt_model(d):
     m = d['model']
-    return (m[:22] + '..') if len(m) > 23 else m
+    return (m[:22] + '..') if len(m) > 24 else m
 
 
 def fmt_serial(d):
@@ -832,7 +1107,11 @@ def fmt_serial(d):
 
 def fmt_poh(d):
     poh = d['smart']['poh']
-    return (f'{poh // 1000}k' if poh > 1000 else str(poh)) if poh else '0'
+    if not poh:
+        return '0h'
+    if poh >= 1000:
+        return f'{poh / 1000:.1f}k'
+    return f'{poh}h'
 
 
 def fmt_temp(d):
@@ -843,135 +1122,80 @@ def fmt_temp(d):
 def fmt_errs(d):
     smart = d['smart']
     errs = []
-    if smart['pend']:    errs.append(f'Pend:{smart["pend"]}')
-    if smart['uncorr']:  errs.append(f'Unc:{smart["uncorr"]}')
-    if smart['realloc']: errs.append(f'Realloc:{smart["realloc"]}')
-    return ' '.join(errs) if errs else '-'
+    if smart['pend']:    errs.append(f'P:{smart["pend"]}')
+    if smart['uncorr']:  errs.append(f'U:{smart["uncorr"]}')
+    if smart['realloc']: errs.append(f'R:{smart["realloc"]}')
+    return ' '.join(errs) if errs else '0'
+
+
+def fmt_disk_mounts(d):
+    lsblk = d.get('lsblk', {})
+    mps = []
+    if lsblk.get('mountpoint'):
+        mps.append(lsblk['mountpoint'])
+    for ch in lsblk.get('children', []):
+        mp = ch.get('mountpoint')
+        if mp:
+            mps.append(mp)
+        for sub in ch.get('children', []):
+            if sub.get('mountpoint'):
+                mps.append(sub['mountpoint'])
+    if mps:
+        seen = []
+        for m in mps:
+            if m not in seen:
+                seen.append(m)
+        res = ', '.join(seen)
+        return (res[:18] + '..') if len(res) > 20 else res
+    return '-'
 
 
 def fmt_state(d):
-    return d['state_txt'] if d['state_txt'] else '-'
+    if d['raid_md']:
+        st = d['state_txt'] or d['md_state'] or 'unknown'
+        return st
+    return fmt_disk_mounts(d)
 
 
-def build_raid_line1_core(r, selected=False):
-    state_col = r['state_col']
-    su        = r['su']
-    md        = r['md']
-    level     = r['level']
-    active    = r['active']
-    total     = r['total']
-    usage_str = r['df']['usage_str']
-    mount_pt  = r['df']['mount_pt']
+def build_raid_cells(r, selected=False, expanded=False):
+    df = r['df']
+    size_val  = df['total'] if df['total'] != '-' else r['size']
+    used_val  = df['used']
+    avail_val = df['avail']
+    pct_val   = df['pct']
 
-    if not r['anomaly']:
-        core = (
-            f'{state_col}■ {su}{RESET}  {BLUE}{BOLD if selected else ""}{md}{RESET}  '
-            f'{GRAY}{level}{RESET}  {GRAY}{active}/{total} devices{RESET}'
-        )
-        if usage_str:
-            core += f'  {GRAY}Usage:{RESET} {usage_str}'
-        if mount_pt:
-            core += f'  {GRAY}({mount_pt}){RESET}'
+    if df['mount_pt'] != '-':
+        use_cell = f'{usage_bar(pct_val, 10)} {pct_val:>4.0f}%'
     else:
-        core = f'{state_col}■ {su}{RESET}  {BLUE}{BOLD if selected else ""}{md}{RESET}  {GRAY}{level}{RESET}'
-        if mount_pt:
-            core += f'  {GRAY}({mount_pt}){RESET}'
-    return core
+        use_cell = f'{GRAY}unmounted{RESET}'
 
+    st_col = r['state_col']
+    su     = r['su']
+    dev_ratio = f"{r['active']}/{r['total']}"
+    state_cell = f'{st_col}● {su}{RESET} {GRAY}({dev_ratio}){RESET}'
 
-def compute_layout(telemetry):
-    """Compute tight column widths and unified row width across RAID and Standalone tables."""
-    all_disks = [d for r in telemetry['raids'] for d in r['disks']] + list(telemetry['standalone'])
-    w_model  = max([len('Model')]  + [len(fmt_model(d))  for d in all_disks])
-    w_dev    = max([len('Device')] + [len(d['dev'])      for d in all_disks])
-    w_serial = max([len('Serial')] + [len(fmt_serial(d)) for d in all_disks])
-    w_size   = max([len('Size')]   + [len(d['size'])     for d in all_disks])
-    w_type   = max([len('Type')]   + [len(d['type'])     for d in all_disks])
-    w_poh    = max([len('POH')]    + [len(fmt_poh(d))    for d in all_disks])
-    w_temp   = max([len('Temp')]   + [len(fmt_temp(d))   for d in all_disks])
-    w_err    = max([len('Errors')] + [len(fmt_errs(d))   for d in all_disks])
-    w_state  = max([len('State')]  + [len(fmt_state(d))  for d in all_disks])
-
-    disk_row_w = (
-        2 + w_model + 2 + w_dev + 2 + w_serial + 2 + w_size + 2 +
-        w_type + 2 + w_poh + 2 + w_temp + 2 + w_err + 2 + w_state
-    )
-
-    raid_row_w = 0
-    for r in telemetry['raids']:
-        core = build_raid_line1_core(r, selected=False)
-        raid_row_w = max(raid_row_w, 2 + vis_len(core))
-
-    row_w = max(disk_row_w, raid_row_w)
-    return {
-        'w_model':    w_model,
-        'w_dev':      w_dev,
-        'w_serial':   w_serial,
-        'w_size':     w_size,
-        'w_type':     w_type,
-        'w_poh':      w_poh,
-        'w_temp':     w_temp,
-        'w_err':      w_err,
-        'w_state':    w_state,
-        'disk_row_w': disk_row_w,
-        'row_w':      row_w,
-    }
-
-
-def format_raid_lines(r, layout, selected=False, interactive=True):
-    """Return list of formatted lines for a RAID array header."""
-    prefix = (f'{BG_SEL}{CYAN}{BOLD}❯ {RESET}{BG_SEL}' if selected else '  ') if interactive else ''
-    core   = build_raid_line1_core(r, selected=selected)
-    row_w  = layout['row_w'] if interactive else (vis_len(core))
-    cur_w  = (2 if interactive else 0) + vis_len(core)
-    pad    = ' ' * max(0, row_w - cur_w)
-
-    if selected:
-        core_bg = core.replace(RESET, RESET + BG_SEL)
-        line1   = f'{prefix}{core_bg}{pad}{RESET}  {CYAN}[Enter: Actions]{RESET}'
+    if expanded:
+        arr_col = f'{CYAN}{BOLD}▾ {r["md"]}{RESET}'
+    elif selected:
+        arr_col = f'{CYAN}{BOLD}❯ {r["md"]}{RESET}'
     else:
-        line1   = f'{prefix}{core}{pad}'
+        arr_col = f'{BLUE}{BOLD}{r["md"]}{RESET}'
 
-    lines = [line1]
-    indent_sub = '    ' if interactive else '  '
+    mnt_col = f'{WHITE}{df["mount_pt"]}{RESET}' if df['mount_pt'] != '-' else f'{GRAY}-{RESET}'
 
-    if r['anomaly']:
-        mismatch  = r['mismatch']
-        active    = r['active']
-        total     = r['total']
-        usage_str = r['df']['usage_str']
-        detail = (
-            f'{indent_sub}{YELLOW}!{RESET}  '
-            f'{GRAY}Mismatch: {RED if mismatch else GREEN}{mismatch}{RESET}  '
-            f'{GRAY}Active: {WHITE}{active}/{total}{RESET}'
-        )
-        if usage_str:
-            detail += f'  {GRAY}Usage:{RESET} {usage_str}'
-        lines.append(detail)
-
-    if r['sync_str']:
-        lines.append(f'{indent_sub}{DARK_GRAY}╰─{RESET} {r["sync_str"].strip()}')
-
-    return lines
+    return [
+        arr_col,
+        mnt_col,
+        f'{MAGENTA}{r["level"]}{RESET}',
+        f'{WHITE}{size_val}{RESET}',
+        f'{WHITE}{used_val}{RESET}',
+        f'{GREEN}{avail_val}{RESET}' if avail_val != '-' else f'{GRAY}-{RESET}',
+        use_cell,
+        state_cell,
+    ]
 
 
-def format_disk_header(layout, indent='  '):
-    return (
-        f'{indent}{BOLD}{WHITE}'
-        f'{"Model":<{layout["w_model"]}}  '
-        f'{"Device":<{layout["w_dev"]}}  '
-        f'{"Serial":<{layout["w_serial"]}}  '
-        f'{"Size":<{layout["w_size"]}}  '
-        f'{"Type":<{layout["w_type"]}}  '
-        f'{"POH":<{layout["w_poh"]}}  '
-        f'{"Temp":<{layout["w_temp"]}}  '
-        f'{"Errors":<{layout["w_err"]}}  '
-        f'{"State":<{layout["w_state"]}}'
-        f'{RESET}'
-    )
-
-
-def format_disk_row(d, layout, selected=False, expanded=False, interactive=False):
+def build_disk_cells(d, selected=False, expanded=False):
     smart      = d['smart']
     model      = fmt_model(d)
     serial_fmt = fmt_serial(d)
@@ -984,201 +1208,334 @@ def format_disk_row(d, layout, selected=False, expanded=False, interactive=False
     temp_out   = fmt_temp(d)
 
     err_str    = fmt_errs(d)
-    err_col    = RED if err_str != '-' else GRAY
+    err_col    = RED if err_str != '0' else GREEN
 
-    type_col   = CYAN if d['type'] == 'SSD' else YELLOW
+    type_col   = CYAN if d['type'] in ('SSD', 'NVMe') else YELLOW
 
     state_txt  = fmt_state(d)
-    if   re.search(r'faulty|fail',           state_txt): state_col = RED
-    elif re.search(r'spare',                  state_txt): state_col = BLUE
-    elif re.search(r'rebuild|recover|resync', state_txt): state_col = YELLOW
-    else:                                                 state_col = GRAY
-
-    model_col  = RED if RED in (poh_col, temp_col, err_col, state_col) else WHITE
-
-    if not interactive:
-        prefix = '  '
+    if d['raid_md']:
+        if   re.search(r'faulty|fail',           state_txt): state_col, badge = RED,    '✖ '
+        elif re.search(r'spare',                  state_txt): state_col, badge = BLUE,   '◌ '
+        elif re.search(r'rebuild|recover|resync', state_txt): state_col, badge = YELLOW, '↻ '
+        else:                                                 state_col, badge = GREEN,  '● '
+        state_cell = f'{state_col}{badge}{state_txt}{RESET}'
     else:
-        arrow  = '▾' if expanded else ('❯' if selected else ' ')
-        prefix = f'{BG_SEL if selected else ""}{CYAN}{BOLD}{arrow}{RESET}{BG_SEL if selected else ""} ' if (selected or expanded) else '  '
+        state_col  = WHITE if state_txt != '-' else GRAY
+        state_cell = f'{state_col}{state_txt}{RESET}'
 
-    bg = BG_SEL if selected else ''
-    core = (
-        f'{model_col}{BOLD if selected else ""}{model:<{layout["w_model"]}}{RESET}{bg}  '
-        f'{CYAN}{d["dev"]:<{layout["w_dev"]}}{RESET}{bg}  '
-        f'{GRAY}{serial_fmt:<{layout["w_serial"]}}{RESET}{bg}  '
-        f'{WHITE}{d["size"]:<{layout["w_size"]}}{RESET}{bg}  '
-        f'{type_col}{d["type"]:<{layout["w_type"]}}{RESET}{bg}  '
-        f'{poh_col}{poh_fmt:<{layout["w_poh"]}}{RESET}{bg}  '
-        f'{temp_col}{temp_out:<{layout["w_temp"]}}{RESET}{bg}  '
-        f'{err_col}{err_str:<{layout["w_err"]}}{RESET}{bg}  '
-        f'{state_col}{state_txt:<{layout["w_state"]}}{RESET}{bg}'
-    )
+    model_col = RED if RED in (poh_col, temp_col, err_col) else WHITE
+    dev_str   = d['dev']
+    if expanded:
+        dev_cell = f'{CYAN}{BOLD}▾ {dev_str}{RESET}'
+    elif selected:
+        dev_cell = f'{CYAN}{BOLD}❯ {dev_str}{RESET}'
+    else:
+        dev_cell = f'{CYAN}{dev_str}{RESET}'
 
-    cur_w = 2 + layout['disk_row_w'] - 2
-    pad   = (' ' * max(0, layout['row_w'] - cur_w)) if interactive else ''
-    hint  = f'  {CYAN}{"[Enter: Collapse]" if expanded else "[Enter: Details]"}{RESET}' if selected else ''
-
-    return f'{prefix}{bg}{core}{pad}{RESET if selected else ""}{hint}'
-
-
-def format_disk_expanded(d, layout):
-    """Render a closed inline rounded box with full SMART and hardware details for a drive."""
-    smart      = d['smart']
-    poh        = smart['poh']
-    years      = poh // 8760
-    days       = (poh % 8760) // 24
-    poh_detail = f"{poh:,}h ({years}y {days}d)" if poh else "0h"
-
-    health_col = GREEN if 'PASS' in smart['health'].upper() or 'OK' in smart['health'].upper() else (
-        RED if 'FAIL' in smart['health'].upper() else YELLOW
-    )
-
-    sata_compact = re.sub(r'\s*\(current:.*?\)', '', smart['sata_ver']).strip()
-    if len(sata_compact) > 20:
-        sata_compact = sata_compact[:20]
-
-    title = f'{CYAN}{BOLD}{d["dev"]}{RESET} {GRAY}({d["model"]}){RESET}'
-    body  = [
-        (
-            f'{GRAY}Serial:{RESET} {WHITE}{smart["serial"][:18]:<18}{RESET}  '
-            f'{GRAY}Firmware:{RESET} {WHITE}{smart["firmware"][:10]:<10}{RESET}  '
-            f'{GRAY}Health:{RESET}    {health_col}{BOLD}{smart["health"]}{RESET}'
-        ),
-        (
-            f'{GRAY}Media:{RESET}  {WHITE}{smart["rotation"][:18]:<18}{RESET}  '
-            f'{GRAY}Form:{RESET}     {WHITE}{smart["form_factor"][:10]:<10}{RESET}  '
-            f'{GRAY}Interface:{RESET} {WHITE}{sata_compact}{RESET}'
-        ),
-        (
-            f'{GRAY}Power:{RESET}  {WHITE}{poh_detail[:18]:<18}{RESET}  '
-            f'{GRAY}Cycles:{RESET}   {WHITE}{str(smart["power_cycles"])[:10]:<10}{RESET}  '
-            f'{GRAY}Load/Stop:{RESET} {WHITE}{smart["load_cycles"]} / {smart["start_stop"]}{RESET}'
-        ),
+    return [
+        dev_cell,
+        f'{model_col}{model}{RESET}',
+        f'{GRAY}{serial_fmt}{RESET}',
+        f'{WHITE}{d["size"]}{RESET}',
+        f'{type_col}{d["type"]}{RESET}',
+        f'{poh_col}{poh_fmt}{RESET}',
+        f'{temp_col}{temp_out}{RESET}',
+        f'{err_col}{err_str}{RESET}',
+        state_cell,
     ]
 
-    if d['raid_md']:
-        body.append(
-            f'{GRAY}RAID:{RESET}   {BLUE}{d["raid_md"]}{RESET} '
-            f'({CYAN}{d["member_dev"]}{RESET} · Slot {WHITE}{d["slot"]}{RESET} · '
-            f'State: {GREEN if "sync" in d["md_state"] else YELLOW}{d["md_state"] or d["state_txt"]}{RESET} · '
-            f'Errors: {RED if d["md_errors"] != "0" else GREEN}{d["md_errors"]}{RESET})'
-        )
-    elif d.get('lsblk', {}).get('children'):
-        parts = []
-        for ch in d['lsblk'].get('children', []):
-            mp = ch.get('mountpoint')
-            if not mp and ch.get('children'):
-                sub_mps = [c.get('mountpoint') for c in ch.get('children', []) if c.get('mountpoint')]
-                if sub_mps:
-                    mp = ','.join(sub_mps)
-            mp = mp or ch.get('fstype') or ''
-            parts.append(f"{ch.get('name')} ({ch.get('size')}{' ' + mp if mp else ''})")
-        if parts:
-            mounts_str = ' · '.join(parts)
-            if len(mounts_str) > 70:
-                mounts_str = mounts_str[:68] + '..'
-            body.append(f'{GRAY}Mounts:{RESET} {WHITE}{mounts_str}{RESET}')
 
-    # Critical SMART attributes table
-    key_ids = {1, 5, 7, 9, 10, 12, 187, 188, 192, 193, 194, 196, 197, 198, 199, 200, 202, 231, 233}
-    shown_attrs = [a for a in smart['attrs'] if a['id'] in key_ids or a['raw_int'] > 0][:10]
-    if shown_attrs:
-        body.append('SEP')
-        body.append(
-            f'{BOLD}{GRAY}{"ID":<4}  {"SMART Attribute":<26}  '
-            f'{"Val":<4}  {"Wrst":<4}  {"Thr":<4}  {"Raw Value"}{RESET}'
-        )
-        for a in shown_attrs:
-            is_err_attr = a['id'] in (5, 187, 188, 196, 197, 198, 199) and a['raw_int'] > 0
-            row_col  = RED if is_err_attr else WHITE
-            raw_disp = a['raw'][:24]
-            body.append(
-                f'{GRAY}{a["id"]:<4}{RESET}  '
-                f'{row_col}{a["name"][:26]:<26}{RESET}  '
-                f'{GRAY}{a["value"]:<4}  {a["worst"]:<4}  {a["thresh"]:<4}{RESET}  '
-                f'{row_col}{raw_disp}{RESET}'
-            )
+def compute_layout(telemetry):
+    """Compute synchronized duf-style column widths across the RAID table and Disk tables."""
+    raid_headers = ['ARRAY', 'MOUNTED ON', 'LEVEL', 'SIZE', 'USED', 'AVAIL', 'USE%', 'STATE']
+    raid_aligns  = ['left',  'left',       'left',  'right', 'right', 'right', 'left', 'left']
+    raid_widths  = [len(h) for h in raid_headers]
 
-    if smart['selftests']:
-        st_compact = re.sub(r'\s{2,}', ' · ', smart['selftests'][0].lstrip('#').strip())
-        body.append('SEP')
-        body.append(f'{GRAY}Self-Test:{RESET} #{WHITE}{st_compact[:66]}{RESET}')
-
-    return make_box('  ', title, body, target_outer_w=layout['row_w'])
-
-
-def render_static(telemetry):
-    """Print the classic static RAID & Disk report (used by --static and non-TTY callers)."""
-    layout = compute_layout(telemetry)
-    print()
     for r in telemetry['raids']:
-        for ln in format_raid_lines(r, layout, selected=False, interactive=False):
-            print(ln)
-        if r['disks']:
-            print(format_disk_header(layout, '  '))
-            for d in r['disks']:
-                print(format_disk_row(d, layout, interactive=False))
-        print()
+        cells = build_raid_cells(r, selected=True, expanded=True)
+        for i, c in enumerate(cells):
+            raid_widths[i] = max(raid_widths[i], vis_len(c))
 
-    if telemetry['standalone']:
-        print(f'{MAGENTA}■ Standalone Disks{RESET}')
-        print(format_disk_header(layout, '  '))
-        for d in telemetry['standalone']:
-            print(format_disk_row(d, layout, interactive=False))
-        print()
+    disk_headers_raid = ['DEVICE', 'MODEL', 'SERIAL', 'SIZE', 'TYPE', 'POH', 'TEMP', 'ERRORS', 'STATE']
+    disk_headers_stnd = ['DEVICE', 'MODEL', 'SERIAL', 'SIZE', 'TYPE', 'POH', 'TEMP', 'ERRORS', 'MOUNTED ON']
+    disk_aligns       = ['left',   'left',  'left',   'right', 'left', 'right', 'right', 'right', 'left']
+    disk_widths       = [max(len(h1), len(h2)) for h1, h2 in zip(disk_headers_raid, disk_headers_stnd)]
 
-    print(f'{GRAY}Last updated: {telemetry["updated_at"]}{RESET}\n')
+    all_disks = [d for r in telemetry['raids'] for d in r['disks']] + list(telemetry['standalone'])
+    for d in all_disks:
+        cells = build_disk_cells(d, selected=True, expanded=True)
+        for i, c in enumerate(cells):
+            disk_widths[i] = max(disk_widths[i], vis_len(c))
+
+    def total_inner(w_list):
+        return sum(w_list) + 2 * len(w_list) + max(0, len(w_list) - 1)
+
+    col0 = max(raid_widths[0], disk_widths[0])
+    raid_widths[0] = col0
+    disk_widths[0] = col0
+
+    r_inner = total_inner(raid_widths)
+    d_inner = total_inner(disk_widths)
+    target_inner = max(r_inner, d_inner, 88)
+
+    if r_inner < target_inner:
+        diff = target_inner - r_inner
+        if raid_widths[1] < disk_widths[1] and (disk_widths[1] - raid_widths[1]) <= diff:
+            c1_add = disk_widths[1] - raid_widths[1]
+            raid_widths[1] += c1_add
+            diff -= c1_add
+        raid_widths[-1] += diff
+
+    if d_inner < target_inner:
+        diff = target_inner - d_inner
+        if disk_widths[1] < raid_widths[1] and (raid_widths[1] - disk_widths[1]) <= diff:
+            c1_add = raid_widths[1] - disk_widths[1]
+            disk_widths[1] += c1_add
+            diff -= c1_add
+        disk_widths[-1] += diff
+
+    outer_w = target_inner + 2
+
+    return {
+        'raid_headers':      raid_headers,
+        'raid_aligns':       raid_aligns,
+        'raid_widths':       raid_widths,
+        'disk_headers_raid': disk_headers_raid,
+        'disk_headers_stnd': disk_headers_stnd,
+        'disk_aligns':       disk_aligns,
+        'disk_widths':       disk_widths,
+        'inner_w':           target_inner,
+        'outer_w':           outer_w,
+        'row_w':             outer_w + 2,
+    }
 
 
 ################################################################################
-# Interactive Terminal UI (Arrow Keys + Enter Actions + Expandable Details)
+# Progressive Drill-Down Catalogs (RAID & Drive Actions + Deep Attribute Explanations)
 ################################################################################
 
-def read_key(timeout=2.0):
-    """Read a single keypress or escape sequence from stdin with timeout."""
-    fd = sys.stdin.fileno()
-    rlist, _, _ = select.select([fd], [], [], timeout)
-    if not rlist:
-        return None
-    ch = os.read(fd, 1).decode('utf-8', errors='ignore')
-    if ch == '\x1b':
-        rlist2, _, _ = select.select([fd], [], [], 0.04)
-        if rlist2:
-            ch2 = os.read(fd, 1).decode('utf-8', errors='ignore')
-            if ch2 in ('[', 'O'):
-                rlist3, _, _ = select.select([fd], [], [], 0.04)
-                if rlist3:
-                    ch3 = os.read(fd, 1).decode('utf-8', errors='ignore')
-                    if ch3 == 'A': return 'UP'
-                    if ch3 == 'B': return 'DOWN'
-                    if ch3 == 'C': return 'RIGHT'
-                    if ch3 == 'D': return 'LEFT'
-                    if ch3 in ('5', '6'):
-                        os.read(fd, 1)
-                        return 'PGUP' if ch3 == '5' else 'PGDN'
-        return 'ESC'
-    elif ch in ('\r', '\n'):
-        return 'ENTER'
-    elif ch == ' ':
-        return 'SPACE'
-    elif ch in ('\x7f', '\x08'):
-        return 'BACKSPACE'
-    elif ch == '\x03':
-        return 'CTRL_C'
-    return ch
+SMART_ATTR_CATALOG = {
+    1:   (
+        'Raw Read Error Rate',
+        'GREEN',
+        'Rate of hardware read errors from the disk surface before ECC correction. Note: Seagate/WDC enterprise drives normalise this internally; raw 0 is ideal.',
+        'Non-zero or rapidly climbing raw values on WDC/HGST drives can indicate head degradation or media surface wear.',
+    ),
+    2:   (
+        'Throughput Performance',
+        'GREEN',
+        'Overall internal throughput efficiency of the drive measured during offline operations.',
+        'Degradation below threshold indicates mechanical or servo slowdown.',
+    ),
+    3:   (
+        'Spin-Up Time',
+        'GREEN',
+        'Average time (in milliseconds) required for the spindle motor to accelerate platters from 0 RPM to full operating RPM.',
+        'Increasing spin-up times point to spindle bearing wear or power delivery under-voltage.',
+    ),
+    4:   (
+        'Start / Stop Count',
+        'GREEN',
+        'Total number of spindle motor start/stop cycles over the lifetime of the drive.',
+        'High counts (>10,000) increase mechanical wear on spindle bearings and heads.',
+    ),
+    5:   (
+        'Reallocated Sectors Count (CRITICAL)',
+        'RED',
+        'Count of bad sectors that failed read/write verification and were permanently remapped to spare reserve sectors.',
+        'Any non-zero value means physical surface damage has occurred. If this number grows, replace the drive immediately.',
+    ),
+    7:   (
+        'Seek Error Rate',
+        'GREEN',
+        'Rate of magnetic head positioning errors when seeking across tracks.',
+        'Elevated seek errors indicate actuator arm, voice coil, or servo track issues.',
+    ),
+    8:   (
+        'Seek Time Performance',
+        'GREEN',
+        'Efficiency of magnetic head seek operations during internal tests.',
+        'Declining values suggest mechanical friction or actuator aging.',
+    ),
+    9:   (
+        'Power-On Hours (POH)',
+        'GREEN',
+        'Total cumulative hours the drive has been powered on (8,760 hours = 1 continuous year).',
+        'Enterprise HDDs are rated for ~43,800h (5 years) to 50,000h+ before preventative replacement is recommended.',
+    ),
+    10:  (
+        'Spin Retry Count (CRITICAL)',
+        'RED',
+        'Number of retry attempts required to spin platters up to operating speed after the first attempt failed.',
+        'Non-zero values indicate severe spindle motor, bearing, or 12V power rail problems.',
+    ),
+    12:  (
+        'Power Cycle Count',
+        'GREEN',
+        'Total number of full power-on / power-off cycles experienced by the device.',
+        'Normal metric; frequent cold power cycling causes thermal expansion/contraction stress.',
+    ),
+    22:  (
+        'Helium Level',
+        'GREEN',
+        'Percentage (0–100%) of internal hermetically sealed helium atmosphere remaining inside a HelioSeal enterprise drive.',
+        'Values below threshold (25) indicate seal leakage, which increases aerodynamic drag, heat, and head flying height errors.',
+    ),
+    187: (
+        'Reported Uncorrectable Errors (CRITICAL)',
+        'RED',
+        'Number of read errors that could not be recovered by hardware Error-Correcting Code (ECC).',
+        'Non-zero values mean unrecoverable read failures were returned to the host/RAID layer.',
+    ),
+    188: (
+        'Command Timeout',
+        'YELLOW',
+        'Number of aborted operations due to HDD/SSD controller unresponsiveness or timeout.',
+        'Often caused by loose SATA/SAS cables, backplane issues, or drive firmware stalls.',
+    ),
+    192: (
+        'Power-Off Retract Count',
+        'GREEN',
+        'Number of times the heads were loaded onto the ramp during an unexpected power loss or emergency unload.',
+        'High counts indicate frequent unclean shutdowns or power drops.',
+    ),
+    193: (
+        'Load / Unload Cycle Count',
+        'GREEN',
+        'Number of times the read/write heads parked onto the unload ramp and loaded back onto the platters.',
+        'Enterprise drives are typically rated for 300,000 to 600,000 load cycles.',
+    ),
+    194: (
+        'Temperature Celsius',
+        'GREEN',
+        'Current internal temperature measured by the on-drive thermal sensor.',
+        'Ideal operating range is 25°C–40°C. Sustained operation >45°C accelerates lubricant breakdown; >50°C is critical.',
+    ),
+    196: (
+        'Reallocation Event Count (CRITICAL)',
+        'RED',
+        'Total number of attempts to transfer data from a bad sector to the spare sector pool (both successful and unsuccessful).',
+        'Non-zero values confirm physical media degradation.',
+    ),
+    197: (
+        'Current Pending Sector Count (CRITICAL)',
+        'RED',
+        'Number of unstable sectors waiting to be remapped on the next write or parity repair operation.',
+        'CRITICAL: Unreadable sectors currently exist on the drive. A RAID parity scrub/repair will rewrite and clear or reallocate them.',
+    ),
+    198: (
+        'Offline Uncorrectable Sector Count (CRITICAL)',
+        'RED',
+        'Total number of uncorrectable sectors discovered during offline surface scans.',
+        'CRITICAL: Immediate indicator of failing media surface. Prepare replacement drive.',
+    ),
+    199: (
+        'UDMA CRC Error Count',
+        'YELLOW',
+        'Number of interface cyclic redundancy check (CRC) errors detected during host-to-drive data transfer.',
+        'Almost always caused by a degraded SATA/SAS cable, dirty backplane connector, or HBA port rather than the platters.',
+    ),
+    200: (
+        'Multi-Zone Error Rate / Write Error Rate',
+        'YELLOW',
+        'Rate of errors found when writing a sector across multiple platter zones.',
+        'Non-zero values can indicate recording head weakness.',
+    ),
+}
 
 
-def build_selectable_items(telemetry):
-    """Build ordered list of selectable items: ('raid', raid_dict) and ('disk', disk_dict)."""
+def get_disk_sub_items(d, show_raw_smart=False):
+    """Build ordered list of selectable sub-items inside an expanded disk drawer."""
     items = []
-    for r in telemetry['raids']:
-        items.append(('raid', r['md'], r))
-        for d in r['disks']:
-            items.append(('disk', d['dev'], d))
-    for d in telemetry['standalone']:
-        items.append(('disk', d['dev'], d))
+    smart = d['smart']
+    key_ids = {1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 187, 188, 192, 193, 194, 196, 197, 198, 199, 200, 202, 231, 233}
+    shown_attrs = [a for a in smart['attrs'] if a['id'] in key_ids or a['raw_int'] > 0][:12]
+    for a in shown_attrs:
+        items.append(('smart_attr', f"attr_{a['id']}", a))
+
+    items.append(('disk_act', 'short_test', '[s] Start SMART Short Offline Self-Test (~2 min)'))
+    items.append(('disk_act', 'long_test',  '[l] Start SMART Extended Surface Self-Test'))
+    items.append(('disk_act', 'abort_test', '[x] Abort Running SMART Self-Test'))
+    items.append(('disk_act', 'toggle_raw', f"[d] {'Hide' if show_raw_smart else 'Show'} Full smartctl --all Output"))
+    items.append(('disk_act', 'back',       '[q] Back to Overview Table (Esc / ←)'))
     return items
+
+
+def get_disk_item_meta(sub_type, sub_key, sub_obj, d):
+    """Return deep L2 checkpoint metadata for a selected SMART attribute or disk action."""
+    dev = d['dev']
+    if sub_type == 'smart_attr':
+        a = sub_obj
+        aid = a['id']
+        cat = SMART_ATTR_CATALOG.get(aid)
+        if cat:
+            title_desc, sev, info_txt, impact_txt = cat
+        else:
+            title_desc = a['name'].replace('_', ' ')
+            sev = 'RED' if a['raw_int'] > 0 and aid in (5, 187, 188, 196, 197, 198, 199) else 'GREEN'
+            info_txt = f"Vendor SMART attribute #{aid} ({a['name']}). Current normalized value={a['value']}, worst={a['worst']}, threshold={a['thresh']}."
+            impact_txt = f"Current raw telemetry counter is '{a['raw']}'. Monitor for sudden changes toward threshold ({a['thresh']})."
+
+        is_bad = (aid in (5, 10, 187, 196, 197, 198) and a['raw_int'] > 0)
+        risk_col = RED if is_bad else (YELLOW if sev == 'YELLOW' and a['raw_int'] > 0 else GREEN)
+        risk_lbl = 'CRITICAL ANOMALY DETECTED' if is_bad else ('HEALTHY — Within Normal Spec' if risk_col == GREEN else 'ADVISORY METRIC')
+
+        return {
+            'is_Executable': False,
+            'title':  f"SMART Attribute #{aid}: {a['name']} ({dev})",
+            'risk':   f"{risk_col}■ {risk_lbl} · Value: {a['value']} (Worst: {a['worst']}, Thresh: {a['thresh']}) · Raw: {a['raw']}{RESET}",
+            'kernel': f"smartctl --all {dev} (ATA/SMART Attribute ID {aid})",
+            'info':   info_txt,
+            'impact': impact_txt,
+        }
+
+    # Disk actions
+    catalog = {
+        'short_test': {
+            'is_Executable': True,
+            'title':  f'Start SMART Short Offline Self-Test on {dev}',
+            'risk':   f'{GREEN}■ SAFE — Non-Destructive ~2 Minute Captive/Offline Diagnostic{RESET}',
+            'kernel': f'smartctl -t short {dev}',
+            'info':   (
+                'Instructs the drive firmware to run its internal Short Offline Self-Test: checks '
+                'electrical/mechanical performance, read/verify of a small sample of sectors, and headservo.'
+            ),
+            'impact': (
+                'Runs entirely inside the drive controller in the background (~1-2 minutes) with '
+                'negligible impact on normal filesystem or RAID I/O.'
+            ),
+        },
+        'long_test': {
+            'is_Executable': True,
+            'title':  f'Start SMART Extended Surface Self-Test on {dev}',
+            'risk':   f'{YELLOW}■ SAFE FOR DATA (Read-Only) — Full Platter Surface Verification{RESET}',
+            'kernel': f'smartctl -t long {dev}',
+            'info':   (
+                'Runs an exhaustive read-verify scan across 100% of the drive surface inside drive '
+                'firmware to locate any weak or unreadable sectors.'
+            ),
+            'impact': (
+                f'Takes several hours on large HDDs ({d["size"]}). Automatically yields to host I/O, '
+                'but keeps the drive spinning and warm until completion.'
+            ),
+        },
+        'abort_test': {
+            'is_Executable': True,
+            'title':  f'Abort Running SMART Self-Test on {dev}',
+            'risk':   f'{GREEN}■ SAFE — Immediately Cancels Background SMART Test{RESET}',
+            'kernel': f'smartctl -X {dev}',
+            'info':   'Sends the SMART Offline Immediate Abort command to halt any active self-test.',
+            'impact': 'Zero data impact; immediately stops background self-test head activity.',
+        },
+    }
+    return catalog.get(sub_key, {
+        'is_Executable': False,
+        'title':  f'Drive Inspector ({dev})',
+        'risk':   f'{CYAN}■ ZERO HARDWARE IMPACT{RESET}',
+        'kernel': 'None',
+        'info':   'Navigation action.',
+        'impact': 'Zero disk I/O.',
+    })
 
 
 def build_raid_menu_options(r, show_raw_detail=False):
@@ -1210,7 +1567,7 @@ def build_raid_menu_options(r, show_raw_detail=False):
     opts.append(('spd_normal', "[2] Speed Profile: System Default (max 200 MB/s)"))
     opts.append(('spd_turbo',  "[3] Speed Profile: Turbo / Unthrottled (max 1,000 MB/s)"))
     opts.append(('toggle_raw', f"[d] {'Hide' if show_raw_detail else 'Show'} Full mdadm --detail Output"))
-    opts.append(('back',       "[q] Back to Main View (Esc)"))
+    opts.append(('back',       "[q] Back to Overview Table (Esc / ←)"))
     return opts
 
 
@@ -1224,6 +1581,7 @@ def get_raid_action_info(act_key, r):
 
     catalog = {
         'pause': {
+            'is_Executable': True,
             'title':  'Pause Active Parity Check / Scrub',
             'risk':   f'{GREEN}■ SAFE — Non-Destructive · Drops Drive I/O to Zero{RESET}',
             'kernel': f'{sys_path}/{{sync_action="idle", sync_min=<cur_sector>}}',
@@ -1238,6 +1596,7 @@ def get_raid_action_info(act_key, r):
             ),
         },
         'resume': {
+            'is_Executable': True,
             'title':  'Start / Resume Read-Only Parity Check',
             'risk':   f'{GREEN}■ SAFE — 100% Read-Only Verification (Zero Disk Writes){RESET}',
             'kernel': f'{sys_path}/{{sync_max="max", sync_action="check"}}',
@@ -1253,6 +1612,7 @@ def get_raid_action_info(act_key, r):
             ),
         },
         'full_check': {
+            'is_Executable': True,
             'title':  'Start Full Parity Check from 0.0%',
             'risk':   f'{YELLOW}■ SAFE FOR DATA (Read-Only) — Full-Surface Mechanical Read Sweep{RESET}',
             'kernel': f'{sys_path}/{{sync_min="0", sync_max="max", sync_action="check"}}',
@@ -1268,6 +1628,7 @@ def get_raid_action_info(act_key, r):
             ),
         },
         'stop_reset': {
+            'is_Executable': True,
             'title':  'Stop Check & Reset Saved Sector Bookmark',
             'risk':   f'{GREEN}■ SAFE — Non-Destructive · Clears Saved Scrub Position{RESET}',
             'kernel': f'{sys_path}/{{sync_action="idle", sync_min="0", sync_max="max"}}',
@@ -1281,6 +1642,7 @@ def get_raid_action_info(act_key, r):
             ),
         },
         'repair': {
+            'is_Executable': True,
             'title':  'Start Parity Repair Scrub (Rewrites Mismatched Parity)',
             'risk':   f'{YELLOW}■ CAUTION — Writes to Disk if Parity Mismatches Exist{RESET}',
             'kernel': f'{sys_path}/{{sync_action="repair"}} (Confirmation Required)',
@@ -1295,6 +1657,7 @@ def get_raid_action_info(act_key, r):
             ),
         },
         'spd_quiet': {
+            'is_Executable': True,
             'title':  'Speed Profile: Quiet / Background (Max 50 MB/s)',
             'risk':   f'{GREEN}■ SAFE — Lowers Thermal & Mechanical Drive Stress{RESET}',
             'kernel': f'{sys_path}/{{sync_speed_min="1000", sync_speed_max="50000"}} KB/s',
@@ -1308,6 +1671,7 @@ def get_raid_action_info(act_key, r):
             ),
         },
         'spd_normal': {
+            'is_Executable': True,
             'title':  'Speed Profile: System Default (Max 200 MB/s)',
             'risk':   f'{GREEN}■ SAFE — Standard Linux MDADM Balanced Throttle{RESET}',
             'kernel': f'{sys_path}/{{sync_speed_min="1000", sync_speed_max="200000"}} KB/s',
@@ -1321,6 +1685,7 @@ def get_raid_action_info(act_key, r):
             ),
         },
         'spd_turbo': {
+            'is_Executable': True,
             'title':  'Speed Profile: Turbo / Unthrottled (Max 1,000 MB/s)',
             'risk':   f'{YELLOW}■ MODERATE — Maximum Mechanical & Thermal Drive Load{RESET}',
             'kernel': f'{sys_path}/{{sync_speed_min="200000", sync_speed_max="1000000"}} KB/s',
@@ -1334,26 +1699,18 @@ def get_raid_action_info(act_key, r):
                 'power draw, and application I/O latency.'
             ),
         },
-        'toggle_raw': {
-            'title':  'Show / Hide Raw mdadm --detail Output',
-            'risk':   f'{CYAN}■ ZERO HARDWARE IMPACT — Read-Only UI Display{RESET}',
-            'kernel': 'None (renders cached mdadm --detail output)',
-            'info':   'Toggles the full raw mdadm --detail superblock and member table inside this modal.',
-            'impact': 'Zero disk I/O or hardware impact.',
-        },
-        'back': {
-            'title':  'Back to Main View',
-            'risk':   f'{CYAN}■ ZERO HARDWARE IMPACT — Navigation Only{RESET}',
-            'kernel': 'None',
-            'info':   'Closes the RAID Control Modal and returns to the main array and drive table.',
-            'impact': 'Zero disk I/O or hardware impact.',
-        },
     }
-    return catalog.get(act_key, catalog['back'])
+    return catalog.get(act_key, {
+        'is_Executable': False,
+        'title':  'Back to Overview',
+        'risk':   f'{CYAN}■ ZERO HARDWARE IMPACT{RESET}',
+        'kernel': 'None',
+        'info':   'Navigation action.',
+        'impact': 'Zero disk I/O.',
+    })
 
 
 def execute_raid_action(act_key, md):
-    """Execute the confirmed hardware/kernel RAID action and return (ok, status_msg)."""
     if act_key == 'pause':
         return action_pause_check(md)
     elif act_key == 'resume':
@@ -1373,36 +1730,44 @@ def execute_raid_action(act_key, md):
     return False, f"{md}: Unknown action."
 
 
-def render_raid_modal(
-    r,
-    layout,
-    menu_idx,
-    show_raw_detail=False,
-    show_action_info=False,
-    checkpoint_act=None,
-    checkpoint_btn=2,
-    status_msg=None,
-):
-    tel    = r['sync_tel']
-    md     = r['md']
-    su     = r['su']
-    st_col = r['state_col']
+def execute_disk_action(act_key, dev):
+    if act_key == 'short_test':
+        return action_disk_selftest(dev, 'short')
+    elif act_key == 'long_test':
+        return action_disk_selftest(dev, 'long')
+    elif act_key == 'abort_test':
+        return action_disk_selftest(dev, 'abort')
+    return False, f"{dev}: Unknown action."
 
-    # Focused, zero-clutter Approval Window when a command is selected
-    if checkpoint_act is not None:
-        meta  = get_raid_action_info(checkpoint_act, r)
-        title = f'{YELLOW}{BOLD}mdamn Checkpoint — Confirm Hardware Action: {md}{RESET}'
-        body  = [
-            '',
-            f'  {GRAY}Command:{RESET}  {WHITE}{BOLD}{meta["title"]}{RESET}',
-            f'  {GRAY}Safety:{RESET}   {meta["risk"]}',
-            '',
-        ]
 
+################################################################################
+# Progressive Reduction Rendering (Level 0 -> Level 1 -> Level 2)
+################################################################################
+
+def render_l2_checkpoint_box(meta, target_id, layout, checkpoint_btn=2, show_action_info=True, indent='  '):
+    """
+    Render the bottom-level (Level 2) view.
+    Previous menus/tables are REDUCED to a single compact context header above this box!
+    """
+    is_exec = meta.get('is_Executable', True)
+    border_col = YELLOW if is_exec else CYAN
+    title = (
+        f'{YELLOW if is_exec else CYAN}{BOLD}mdamn Deep Point — '
+        f'{"Confirm Hardware Action" if is_exec else "SMART Telemetry Inspector"}: {target_id}{RESET}'
+    )
+
+    body = [
+        '',
+        f'  {GRAY}Target:{RESET}   {WHITE}{BOLD}{meta["title"]}{RESET}',
+        f'  {GRAY}Status:{RESET}   {meta["risk"]}',
+        '',
+    ]
+
+    if is_exec:
         btn_defs = [
             (0, '[y] Yes, Execute', GREEN),
-            (1, '[n] No, Cancel',   RED),
-            (2, '[i] Hide Info & Impact' if show_action_info else '[i] Info & Impact', CYAN),
+            (1, '[n] No, Go Back',  RED),
+            (2, '[i] Hide Details' if show_action_info else '[i] Info & Impact', CYAN),
         ]
         rendered_btns = []
         for b_idx, b_lbl, b_col in btn_defs:
@@ -1412,42 +1777,81 @@ def render_raid_modal(
                 rendered_btns.append(f'   {b_col}{b_lbl}{RESET} ')
         body.append('  ' + '    '.join(rendered_btns))
         body.append('')
+    else:
+        body.append(f'  {BG_SEL}{CYAN}{BOLD} ❯ [Enter / q / Esc] Back to {target_id} Inspector {RESET}')
+        body.append('')
 
-        if show_action_info:
-            body.append('SEP')
-            body.append(f'  {GRAY}Sysfs:{RESET}    {WHITE}{meta["kernel"][:70]}{RESET}')
-            info_lines = textwrap.wrap(meta['info'], width=68)
-            for idx, iln in enumerate(info_lines):
-                prefix = f'  {GRAY}(i) Info:{RESET} ' if idx == 0 else '            '
-                body.append(f'{prefix}{WHITE}{iln}{RESET}')
+    if show_action_info or not is_exec:
+        body.append('SEP')
+        body.append(f'  {GRAY}Source:{RESET}   {WHITE}{meta["kernel"][:74]}{RESET}')
+        info_lines = textwrap.wrap(meta['info'], width=72)
+        for idx, iln in enumerate(info_lines):
+            prefix = f'  {GRAY}(i) Info:{RESET} ' if idx == 0 else '            '
+            body.append(f'{prefix}{WHITE}{iln}{RESET}')
 
-            impact_lines = textwrap.wrap(meta['impact'], width=68)
-            for idx, imln in enumerate(impact_lines):
-                prefix = f'  {GRAY}Impact:{RESET}   ' if idx == 0 else '            '
-                body.append(f'{prefix}{WHITE}{imln}{RESET}')
+        impact_lines = textwrap.wrap(meta['impact'], width=72)
+        for idx, imln in enumerate(impact_lines):
+            prefix = f'  {GRAY}Impact:{RESET}   ' if idx == 0 else '            '
+            body.append(f'{prefix}{WHITE}{imln}{RESET}')
 
-        return make_box('  ', title, body, target_outer_w=layout['row_w'], border_col=YELLOW)
+    return make_box(indent, title, body, target_outer_w=layout['outer_w'] + len(indent), border_col=border_col, sig=True, sig_animated=True)
 
-    title = f'{BLUE}{BOLD}mdamn Array Control & Telemetry: {md}{RESET}'
-    body  = [
-        (
-            f'{GRAY}State:{RESET}   {st_col}■ {BOLD}{su}{RESET} ({r["state_raw"]})   '
-            f'{GRAY}Level:{RESET} {WHITE}{r["level"]}{RESET}   '
-            f'{GRAY}Size:{RESET} {WHITE}{r["size"]}{RESET}   '
-            f'{GRAY}Chunk:{RESET} {WHITE}{r["chunk_size"] or "N/A"}{RESET}'
-        ),
-        (
-            f'{GRAY}Devices:{RESET} {WHITE}{r["active"]}/{r["total"]} active{RESET} '
-            f'(Working: {r["working"]}, Failed: {RED if r["failed"] != "0" else GREEN}{r["failed"]}{RESET}, Spare: {r["spare"]})   '
-            f'{GRAY}Mismatches:{RESET} {RED if r["mismatch"] else GREEN}{r["mismatch"]}{RESET}'
-        ),
-        (
-            f'{GRAY}UUID:{RESET}   {WHITE}{r["uuid"]}{RESET}  '
-            f'{GRAY}Layout:{RESET} {WHITE}{r["layout"] or "N/A"}{RESET}  '
-            f'{GRAY}Events:{RESET} {WHITE}{r["events"]}{RESET}'
-        ),
-        'SEP',
-    ]
+
+def render_focused_raid_view(
+    r,
+    layout,
+    sub_idx=0,
+    show_raw_detail=False,
+    l2_act=None,
+    checkpoint_btn=2,
+    show_action_info=True,
+    status_msg=None,
+    indent='  ',
+):
+    """
+    Level 1 & Level 2 Focused RAID View:
+    - Other cards (Standalone disks, other arrays) are reduced away so we focus on this RAID.
+    - At Level 1: Shows the RAID summary header row + interactive RAID Action list inside the duf card.
+    - At Level 2 (bottom): Reduces the Level 1 menu and member disk table away, leaving only the
+      1-row RAID summary bar + the focused L2 Checkpoint box!
+    """
+    r_w     = layout['raid_widths']
+    inner_w = layout['inner_w']
+    lines   = []
+    sel_line_idx = 0
+
+    # Top of RAID duf card (always preserved as reduced parent context)
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    n_disks = len(r['disks'])
+    mismatch_str = f'{RED}{r["mismatch"]} mismatches{RESET}' if r['mismatch'] else f'{GREEN}0 mismatches{RESET}'
+    banner = (
+        f'{BOLD}{WHITE}{r["md"]}{RESET} {GRAY}— {r["level"]} array · '
+        f'{n_disks} member drive{"s" if n_disks != 1 else ""} · {mismatch_str}{RESET}'
+    )
+    if r['sync_str']:
+        banner += f'  {DARK_GRAY}│{RESET}  {r["sync_str"]}'
+    lines.append(render_full_span_row(banner, inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], r_w, '├', '┤', '─', DARK_GRAY, indent))
+    hdr_cells = [f'{BOLD}{WHITE}{h}{RESET}' for h in layout['raid_headers']]
+    lines.append(render_grid_row(hdr_cells, r_w, layout['raid_aligns'], DARK_GRAY, indent))
+    lines.append(render_junction_line(r_w, r_w, '├', '┤', '─', DARK_GRAY, indent))
+
+    r_cells = build_raid_cells(r, selected=False, expanded=True)
+    lines.append(render_grid_row(r_cells, r_w, layout['raid_aligns'], DARK_GRAY, indent, selected=False))
+
+    # If at Level 2 (bottom point!), REDUCE the Level 1 menu away — close the parent summary card
+    # and show only the selected action's L2 checkpoint box!
+    if l2_act is not None:
+        lines.append(render_junction_line(r_w, [], '╰', '╯', '─', DARK_GRAY, indent))
+        meta = get_raid_action_info(l2_act, r)
+        sel_line_idx = len(lines)
+        lines.extend(render_l2_checkpoint_box(meta, r['md'], layout, checkpoint_btn, show_action_info, indent))
+        return lines, sel_line_idx
+
+    # Otherwise at Level 1: Render interactive RAID telemetry & action selector inside the duf card
+    tel = r['sync_tel']
+    lines.append(render_junction_line(r_w, [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
 
     bar_col = CYAN if tel['sync_action'] == 'check' else (YELLOW if tel['is_paused'] else GREEN)
     spd_str = f"{tel['sync_speed_kb'] / 1024:.1f} MB/s" if tel['sync_speed_kb'] > 0 else "0.0 MB/s"
@@ -1455,62 +1859,420 @@ def render_raid_modal(
         "Paused" if tel['is_paused'] else "Idle"
     )
     try:
-        max_mb = f"{int(tel['speed_max_raw']) // 1000} MB/s"
-    except ValueError:
+        max_kb_int = int(tel['speed_max_raw'].split()[0])
+        max_mb = f"{max_kb_int // 1000} MB/s"
+    except (ValueError, IndexError):
         max_mb = f"{tel['speed_max_raw']} KB/s"
-    body.append(
-        f'{GRAY}Scrub:{RESET}   {usage_bar(tel["pct"], 14, bar_col)} '
-        f'{BOLD}{WHITE}{tel["pct"]:.2f}%{RESET}  '
-        f'{GRAY}Action:{RESET} {CYAN}{tel["sync_action"]}{RESET}  '
-        f'{GRAY}Speed:{RESET} {WHITE}{spd_str}{RESET}  '
-        f'{GRAY}Status:{RESET} {YELLOW if tel["is_paused"] else WHITE}{eta_str}{RESET}'
-    )
-    body.append(
-        f'{GRAY}Sectors:{RESET} {WHITE}{tel["cur_sectors"]:,}{RESET} / {GRAY}{tel["total_sectors"]:,}{RESET} '
-        f'({GRAY}saved:{RESET} {YELLOW if tel["sync_min"] > 0 else GRAY}{tel["sync_min"]:,}{RESET})  '
-        f'{GRAY}Limit:{RESET} {WHITE}{max_mb}{RESET}'
-    )
+
+    lines.append(render_full_span_row(
+        f'{GRAY}UUID:{RESET} {WHITE}{r["uuid"]}{RESET}   '
+        f'{GRAY}Layout:{RESET} {WHITE}{r["layout"] or "N/A"}{RESET}   '
+        f'{GRAY}Chunk:{RESET} {WHITE}{r["chunk_size"] or "N/A"}{RESET}   '
+        f'{GRAY}Events:{RESET} {WHITE}{r["events"]}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_full_span_row(
+        f'{GRAY}Scrub:{RESET} {usage_bar(tel["pct"], 12, bar_col)} {BOLD}{WHITE}{tel["pct"]:.2f}%{RESET}   '
+        f'{GRAY}Action:{RESET} {CYAN}{tel["sync_action"]}{RESET}   '
+        f'{GRAY}Speed:{RESET} {WHITE}{spd_str}{RESET} (max {max_mb})   '
+        f'{GRAY}ETA:{RESET} {YELLOW if tel["is_paused"] else WHITE}{eta_str}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_full_span_row(
+        f'{GRAY}Sector Bookmark:{RESET} {WHITE}{tel["cur_sectors"]:,}{RESET} / {GRAY}{tel["total_sectors"]:,}{RESET} '
+        f'(saved sync_min: {YELLOW if tel["sync_min"] > 0 else GRAY}{tel["sync_min"]:,}{RESET})',
+        inner_w, DARK_GRAY, indent
+    ))
 
     if status_msg:
         ok, msg = status_msg
-        col = GREEN if ok else RED
-        body.append('SEP')
-        body.append(f'{col}{BOLD}➔ {msg}{RESET}')
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{GREEN if ok else RED}{BOLD}➔ {msg}{RESET}', inner_w, DARK_GRAY, indent))
 
-    body.append('SEP')
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{WHITE}Array Controls{RESET} {GRAY}(↑/↓: Select · Enter: Drill Down into Action · q/Esc/←: Back to Overview){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+
     opts = build_raid_menu_options(r, show_raw_detail)
-    menu_idx = max(0, min(menu_idx, len(opts) - 1))
-
-    body.append(
-        f'{BOLD}{WHITE}Select Action '
-        f'{GRAY}(↑/↓: Move · Enter: Checkpoint [Yes / No / (i) Info & Impact]){WHITE}:{RESET}'
-    )
-    for idx, (_, label) in enumerate(opts):
-        if idx == menu_idx:
-            lbl_bg = label.replace(RESET, RESET + BG_SEL)
-            body.append(f'  {BG_SEL}{CYAN}{BOLD}❯ {lbl_bg} {RESET}')
+    sub_idx = max(0, min(sub_idx, len(opts) - 1))
+    for idx, (act_k, label) in enumerate(opts):
+        if idx == sub_idx:
+            sel_line_idx = len(lines)
+            hint = f'{CYAN}[Enter: Open]{RESET}' if act_k != 'back' else f'{CYAN}[Enter: Back]{RESET}'
+            row_txt = f'{CYAN}{BOLD}❯ {label}{RESET}  {hint}'
+            lines.append(render_full_span_row(row_txt, inner_w, DARK_GRAY, indent, bg=BG_SEL))
         else:
-            body.append(f'    {WHITE}{label}{RESET}')
+            lines.append(render_full_span_row(f'  {WHITE}{label}{RESET}', inner_w, DARK_GRAY, indent))
 
     if show_raw_detail:
-        body.append('SEP')
-        body.append(f'{BOLD}{CYAN}Raw mdadm --detail {md}:{RESET}')
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{BOLD}{CYAN}Raw mdadm --detail {r["md"]}:{RESET}', inner_w, DARK_GRAY, indent))
         for raw_ln in r['md_info'].splitlines():
             if raw_ln.strip():
-                body.append(f'  {GRAY}{raw_ln.strip()[:76]}{RESET}')
+                lines.append(render_full_span_row(f'  {GRAY}{raw_ln.strip()}{RESET}', inner_w, DARK_GRAY, indent))
 
-    return make_box('  ', title, body, target_outer_w=layout['row_w'])
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, sel_line_idx
+
+
+def render_focused_disk_view(
+    d,
+    layout,
+    sub_idx=0,
+    show_raw_smart=False,
+    l2_sub=None,
+    checkpoint_btn=2,
+    show_action_info=True,
+    status_msg=None,
+    indent='  ',
+):
+    """
+    Level 1 & Level 2 Focused Drive View:
+    - All other drives and arrays are REDUCED away so only the selected drive is shown!
+    - At Level 1: Shows the 1-row summary for this drive + interactive SMART attributes & drive actions.
+    - At Level 2 (bottom): Reduces the Level 1 attribute table & action list away, leaving only
+      the 1-row drive summary + the deep Attribute Inspector / Self-Test Checkpoint box!
+    """
+    d_w     = layout['disk_widths']
+    inner_w = layout['inner_w']
+    smart   = d['smart']
+    lines   = []
+    sel_line_idx = 0
+
+    # Top of focused Drive duf card (always preserved as reduced parent context)
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    role_str = f'RAID member of {d["raid_md"]} ({d["member_dev"]} · Slot {d["slot"]})' if d['raid_md'] else 'Standalone local disk'
+    health_col = GREEN if 'PASS' in smart['health'].upper() or 'OK' in smart['health'].upper() else (
+        RED if 'FAIL' in smart['health'].upper() else YELLOW
+    )
+    banner = (
+        f'{BOLD}{CYAN}{d["dev"]}{RESET} {GRAY}— {d["model"]} · {role_str} · '
+        f'SMART:{RESET} {health_col}{BOLD}{smart["health"]}{RESET}'
+    )
+    lines.append(render_full_span_row(banner, inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], d_w, '├', '┤', '─', DARK_GRAY, indent))
+    hdrs = layout['disk_headers_raid'] if d['raid_md'] else layout['disk_headers_stnd']
+    d_hdr_cells = [f'{BOLD}{WHITE}{h}{RESET}' for h in hdrs]
+    lines.append(render_grid_row(d_hdr_cells, d_w, layout['disk_aligns'], DARK_GRAY, indent))
+    lines.append(render_junction_line(d_w, d_w, '├', '┤', '─', DARK_GRAY, indent))
+
+    d_cells = build_disk_cells(d, selected=False, expanded=True)
+    lines.append(render_grid_row(d_cells, d_w, layout['disk_aligns'], DARK_GRAY, indent, selected=False))
+
+    # If at Level 2 (bottom point!), REDUCE the Level 1 SMART table & menu away!
+    if l2_sub is not None:
+        lines.append(render_junction_line(d_w, [], '╰', '╯', '─', DARK_GRAY, indent))
+        sub_type, sub_key, sub_obj = l2_sub
+        meta = get_disk_item_meta(sub_type, sub_key, sub_obj, d)
+        sel_line_idx = len(lines)
+        lines.extend(render_l2_checkpoint_box(meta, d['dev'], layout, checkpoint_btn, show_action_info, indent))
+        return lines, sel_line_idx
+
+    # Otherwise at Level 1: Show hardware summary + selectable SMART attributes + drive actions
+    poh        = smart['poh']
+    years      = poh // 8760
+    days       = (poh % 8760) // 24
+    poh_detail = f"{poh:,}h ({years}y {days}d)" if poh else "0h"
+    sata_compact = re.sub(r'\s*\(current:.*?\)', '', smart['sata_ver']).strip()[:24]
+
+    lines.append(render_junction_line(d_w, [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{GRAY}Serial:{RESET} {WHITE}{smart["serial"]}{RESET}   '
+        f'{GRAY}Firmware:{RESET} {WHITE}{smart["firmware"]}{RESET}   '
+        f'{GRAY}Media:{RESET} {WHITE}{smart["rotation"][:18]}{RESET}   '
+        f'{GRAY}Form:{RESET} {WHITE}{smart["form_factor"]}{RESET}   '
+        f'{GRAY}Link:{RESET} {WHITE}{sata_compact}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_full_span_row(
+        f'{GRAY}Power-On:{RESET} {WHITE}{poh_detail}{RESET}   '
+        f'{GRAY}Power Cycles:{RESET} {WHITE}{smart["power_cycles"]}{RESET}   '
+        f'{GRAY}Load/Stop Cycles:{RESET} {WHITE}{smart["load_cycles"]} / {smart["start_stop"]}{RESET}   '
+        f'{GRAY}UDMA CRC Errors:{RESET} {RED if smart["udma_crc"] else GREEN}{smart["udma_crc"]}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+
+    if status_msg:
+        ok, msg = status_msg
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{GREEN if ok else RED}{BOLD}➔ {msg}{RESET}', inner_w, DARK_GRAY, indent))
+
+    sub_items = get_disk_sub_items(d, show_raw_smart)
+    sub_idx = max(0, min(sub_idx, len(sub_items) - 1))
+
+    attr_items = [(idx, it) for idx, it in enumerate(sub_items) if it[0] == 'smart_attr']
+    act_items  = [(idx, it) for idx, it in enumerate(sub_items) if it[0] == 'disk_act']
+
+    if attr_items:
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(
+            f'{BOLD}{WHITE}SMART Telemetry{RESET} {GRAY}(↑/↓: Select Attribute · Enter: Inspect Deep Attribute Details){RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        lines.append(render_full_span_row(
+            f'  {BOLD}{GRAY}{"ID":<4}  {"SMART Attribute":<28}  {"Val":<4}  {"Wrst":<4}  {"Thr":<4}  {"Raw Value"}{RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        for idx, (_, _, a) in attr_items:
+            is_sel = (idx == sub_idx)
+            if is_sel:
+                sel_line_idx = len(lines)
+            is_err_attr = a['id'] in (5, 187, 188, 196, 197, 198, 199) and a['raw_int'] > 0
+            row_col  = RED if is_err_attr else WHITE
+            raw_disp = a['raw'][:24]
+            ptr      = f'{CYAN}{BOLD}❯{RESET}' if is_sel else ' '
+            hint     = f'  {CYAN}[Enter: Explain]{RESET}' if is_sel else ''
+            row_str  = (
+                f'{ptr} {GRAY}{a["id"]:<4}{RESET}  '
+                f'{row_col}{BOLD if is_sel else ""}{a["name"][:28]:<28}{RESET}  '
+                f'{GRAY}{a["value"]:<4}  {a["worst"]:<4}  {a["thresh"]:<4}{RESET}  '
+                f'{row_col}{raw_disp:<24}{RESET}{hint}'
+            )
+            lines.append(render_full_span_row(row_str, inner_w, DARK_GRAY, indent, bg=(BG_SEL if is_sel else '')))
+
+    if smart['selftests']:
+        st_compact = re.sub(r'\s{2,}', ' · ', smart['selftests'][0].lstrip('#').strip())
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{GRAY}Last Self-Test:{RESET} #{WHITE}{st_compact[:74]}{RESET}', inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{WHITE}Drive Diagnostics & Navigation{RESET} {GRAY}(↑/↓: Select · Enter: Drill Down · q/Esc/←: Back){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    for idx, (_, act_k, label) in act_items:
+        is_sel = (idx == sub_idx)
+        if is_sel:
+            sel_line_idx = len(lines)
+            hint = f'{CYAN}[Enter: Open]{RESET}' if act_k != 'back' else f'{CYAN}[Enter: Back]{RESET}'
+            lines.append(render_full_span_row(f'{CYAN}{BOLD}❯ {label}{RESET}  {hint}', inner_w, DARK_GRAY, indent, bg=BG_SEL))
+        else:
+            lines.append(render_full_span_row(f'  {WHITE}{label}{RESET}', inner_w, DARK_GRAY, indent))
+
+    if show_raw_smart:
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{BOLD}{CYAN}Raw smartctl --all {d["dev"]}:{RESET}', inner_w, DARK_GRAY, indent))
+        for raw_ln in smart['raw_out'].splitlines():
+            if raw_ln.strip():
+                lines.append(render_full_span_row(f'  {GRAY}{raw_ln.strip()}{RESET}', inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, sel_line_idx
+
+
+def render_raid_card(
+    r,
+    layout,
+    indent='  ',
+    sel_type=None,
+    sel_id=None,
+    interactive=False,
+    sig=False,
+):
+    """Render Level 0 Overview duf card for a RAID array and its member disks."""
+    r_w     = layout['raid_widths']
+    d_w     = layout['disk_widths']
+    inner_w = layout['inner_w']
+    lines   = []
+    sel_line_idx = None
+
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    n_disks = len(r['disks'])
+    mismatch_str = f'{RED}{r["mismatch"]} mismatches{RESET}' if r['mismatch'] else f'{GREEN}0 mismatches{RESET}'
+    banner = (
+        f'{BOLD}{WHITE}{r["md"]}{RESET} {GRAY}— {r["level"]} array · '
+        f'{n_disks} member drive{"s" if n_disks != 1 else ""} · {mismatch_str}{RESET}'
+    )
+    if r['sync_str']:
+        banner += f'  {DARK_GRAY}│{RESET}  {r["sync_str"]}'
+    lines.append(render_full_span_row(banner, inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], r_w, '├', '┤', '─', DARK_GRAY, indent))
+    hdr_cells = [f'{BOLD}{WHITE}{h}{RESET}' for h in layout['raid_headers']]
+    lines.append(render_grid_row(hdr_cells, r_w, layout['raid_aligns'], DARK_GRAY, indent))
+    lines.append(render_junction_line(r_w, r_w, '├', '┤', '─', DARK_GRAY, indent))
+
+    is_r_sel = (interactive and sel_type == 'raid' and sel_id == r['md'])
+    if is_r_sel:
+        sel_line_idx = len(lines)
+    r_hint = f'{CYAN}[Enter: Drill Into Array]{RESET}' if is_r_sel else ''
+    r_cells = build_raid_cells(r, selected=is_r_sel)
+    lines.append(render_grid_row(r_cells, r_w, layout['raid_aligns'], DARK_GRAY, indent, selected=is_r_sel, hint=r_hint))
+
+    if r['disks']:
+        lines.append(render_junction_line(r_w, d_w, '├', '┤', '─', DARK_GRAY, indent))
+        d_hdr_cells = [f'{BOLD}{WHITE}{h}{RESET}' for h in layout['disk_headers_raid']]
+        lines.append(render_grid_row(d_hdr_cells, d_w, layout['disk_aligns'], DARK_GRAY, indent))
+        lines.append(render_junction_line(d_w, d_w, '├', '┤', '─', DARK_GRAY, indent))
+
+        for d in r['disks']:
+            is_d_sel = (interactive and sel_type == 'disk' and sel_id == d['dev'])
+            if is_d_sel:
+                sel_line_idx = len(lines)
+            d_hint = f'{CYAN}[Enter: Drill Into Drive]{RESET}' if is_d_sel else ''
+            d_cells = build_disk_cells(d, selected=is_d_sel)
+            lines.append(render_grid_row(d_cells, d_w, layout['disk_aligns'], DARK_GRAY, indent, selected=is_d_sel, hint=d_hint))
+
+        lines.append(render_junction_line(d_w, [], '╰', '╯', '─', DARK_GRAY, indent, sig=sig, sig_animated=interactive))
+    else:
+        lines.append(render_junction_line(r_w, [], '╰', '╯', '─', DARK_GRAY, indent, sig=sig, sig_animated=interactive))
+
+    return lines, sel_line_idx
+
+
+def render_standalone_card(
+    standalone_disks,
+    layout,
+    indent='  ',
+    sel_type=None,
+    sel_id=None,
+    interactive=False,
+):
+    """Render Level 0 Overview duf card for all standalone (non-RAID) disks."""
+    d_w     = layout['disk_widths']
+    inner_w = layout['inner_w']
+    lines   = []
+    sel_line_idx = None
+
+    n_st = len(standalone_disks)
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    banner = f'{BOLD}{WHITE}{n_st} standalone disk{"s" if n_st != 1 else ""}{RESET} {GRAY}(local non-RAID block devices){RESET}'
+    lines.append(render_full_span_row(banner, inner_w, DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], d_w, '├', '┤', '─', DARK_GRAY, indent))
+
+    d_hdr_cells = [f'{BOLD}{WHITE}{h}{RESET}' for h in layout['disk_headers_stnd']]
+    lines.append(render_grid_row(d_hdr_cells, d_w, layout['disk_aligns'], DARK_GRAY, indent))
+    lines.append(render_junction_line(d_w, d_w, '├', '┤', '─', DARK_GRAY, indent))
+
+    for d in standalone_disks:
+        is_d_sel = (interactive and sel_type == 'disk' and sel_id == d['dev'])
+        if is_d_sel:
+            sel_line_idx = len(lines)
+        d_hint = f'{CYAN}[Enter: Drill Into Drive]{RESET}' if is_d_sel else ''
+        d_cells = build_disk_cells(d, selected=is_d_sel)
+        lines.append(render_grid_row(d_cells, d_w, layout['disk_aligns'], DARK_GRAY, indent, selected=is_d_sel, hint=d_hint))
+
+    lines.append(render_junction_line(d_w, [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=interactive))
+    return lines, sel_line_idx
+
+
+def render_static(telemetry):
+    """Print the duf-style static RAID & Disk report (used by --static and non-TTY callers)."""
+    layout = compute_layout(telemetry)
+    n_raids = len(telemetry['raids'])
+    has_stnd = bool(telemetry['standalone'])
+    for r_i, r in enumerate(telemetry['raids']):
+        is_last_card = (r_i == n_raids - 1 and not has_stnd)
+        c_lines, _ = render_raid_card(r, layout, indent=' ', interactive=False, sig=is_last_card)
+        for ln in c_lines:
+            print(ln)
+
+    if has_stnd:
+        s_lines, _ = render_standalone_card(telemetry['standalone'], layout, indent=' ', interactive=False)
+        for ln in s_lines:
+            print(ln)
+
+
+################################################################################
+# Interactive Terminal UI (Progressive Drill-Down: Level 0 -> Level 1 -> Level 2)
+################################################################################
+
+def _parse_key_from_fd(fd):
+    ch = os.read(fd, 1).decode('utf-8', errors='ignore')
+    if ch == '\x1b':
+        rlist2, _, _ = select.select([fd], [], [], 0.04)
+        if rlist2:
+            ch2 = os.read(fd, 1).decode('utf-8', errors='ignore')
+            if ch2 in ('[', 'O'):
+                rlist3, _, _ = select.select([fd], [], [], 0.04)
+                if rlist3:
+                    ch3 = os.read(fd, 1).decode('utf-8', errors='ignore')
+                    if ch3 == 'A': return 'UP'
+                    if ch3 == 'B': return 'DOWN'
+                    if ch3 == 'C': return 'RIGHT'
+                    if ch3 == 'D': return 'LEFT'
+                    if ch3 in ('5', '6'):
+                        if select.select([fd], [], [], 0.02)[0]:
+                            os.read(fd, 1)
+                        return 'PGUP' if ch3 == '5' else 'PGDN'
+        return 'ESC'
+    elif ch in ('\r', '\n'):
+        return 'ENTER'
+    elif ch == ' ':
+        return 'SPACE'
+    elif ch in ('\x7f', '\x08'):
+        return 'BACKSPACE'
+    elif ch == '\x03':
+        return 'CTRL_C'
+    return ch
+
+
+def read_key(timeout=2.0):
+    fd = sys.stdin.fileno()
+    rlist, _, _ = select.select([fd], [], [], timeout)
+    if not rlist:
+        return None
+    return _parse_key_from_fd(fd)
+
+
+def read_key_pulsed(timeout=2.0, marker_pos=None, term_size=None):
+    fd = sys.stdin.fileno()
+    deadline = time.monotonic() + timeout
+    tick = 0.06
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        rlist, _, _ = select.select([fd], [], [], min(tick, rem))
+        if rlist:
+            return _parse_key_from_fd(fd)
+        if term_size is not None and shutil.get_terminal_size(term_size) != term_size:
+            return 'RESIZE'
+        if marker_pos is not None:
+            r, c = marker_pos
+            sys.stdout.write(f'\033[{r};{c}H{ncrush_sig(animated=True)}')
+            sys.stdout.flush()
+
+
+def build_selectable_items(telemetry):
+    items = []
+    for r in telemetry['raids']:
+        items.append(('raid', r['md'], r))
+        for d in r['disks']:
+            items.append(('disk', d['dev'], d))
+    for d in telemetry['standalone']:
+        items.append(('disk', d['dev'], d))
+    return items
+
+
+def build_breadcrumb(focus_target, l2_item):
+    """Build a visual breadcrumb trail showing where we are in the drill-down hierarchy."""
+    crumbs = [f'{CYAN if focus_target is None else GRAY}Overview{RESET}']
+    if focus_target is not None:
+        f_type, f_id = focus_target
+        is_l1 = (l2_item is None)
+        crumbs.append(f'{CYAN if is_l1 else GRAY}{BOLD if is_l1 else ""}{f_id}{RESET}')
+    if l2_item is not None:
+        crumbs.append(f'{YELLOW}{BOLD}{l2_item}{RESET}')
+    return f' {DARK_GRAY}❯{RESET} '.join(crumbs)
 
 
 def run_interactive(telemetry):
-    expanded_disks   = set()   # set of '/dev/sdX'
-    active_raid_md   = None    # '/dev/mdX' when RAID modal is open
-    raid_menu_idx    = 0
-    show_raw_detail  = False
-    show_action_info = False
-    checkpoint_act   = None    # action key when at [Yes / No / (i) Info & Impact] checkpoint
+    # Drill-down hierarchy state:
+    # Level 0 (Overview): focus_target is None
+    # Level 1 (Focused Array or Drive): focus_target = ('raid' | 'disk', '/dev/mdX' | '/dev/sdX')
+    # Level 2 (Bottom Point — Action Checkpoint or Attribute Deep-Dive):
+    #   Previous Level 1 menu/table is REDUCED away!
+    focus_target     = None    # None or ('raid'|'disk', id_str)
+    sub_idx          = 0       # cursor index inside Level 1
+    l2_state         = None    # None or ('raid_act', act_key) or ('disk_sub', (sub_type, sub_key, sub_obj))
     checkpoint_btn   = 2       # 0=Yes, 1=No, 2=Info & Impact
-    status_msg       = None    # (bool, str)
+    show_action_info = True
+    show_raw_detail  = False
+    status_msg       = None
     cursor_idx       = 0
     scroll_offset    = 0
 
@@ -1556,78 +2318,111 @@ def run_interactive(telemetry):
             lines = []
             selected_line_idx = 0
 
-            in_approval = (active_raid_md is not None and checkpoint_act is not None)
-            bg_wrap     = fade_line if in_approval else (lambda s: s)
+            # Determine breadcrumb label
+            l2_label = None
+            if l2_state is not None:
+                if l2_state[0] == 'raid_act':
+                    l2_label = l2_state[1]
+                elif l2_state[0] == 'disk_sub':
+                    _, s_key, s_obj = l2_state[1]
+                    l2_label = f"SMART #{s_obj['id']}" if isinstance(s_obj, dict) else s_key
 
-            # Title Bar
-            lines.append(
-                bg_wrap(
-                    f'  {BOLD}{CYAN}mdamn{RESET} {GRAY}v{VERSION}{RESET}  '
-                    f'{DARK_GRAY}│{RESET} {GRAY}↑/↓: Select  Enter: Actions/Details  '
-                    f'a: Expand All  r: Refresh  q: Quit{RESET}'
-                )
+            crumb_str = build_breadcrumb(focus_target, l2_label)
+            nav_help = (
+                '↑/↓: Select · Enter: Drill Down · r/R: Refresh · q: Quit'
+                if focus_target is None else
+                '↑/↓: Select · Enter: Drill Down · Backspace/Esc/←: Up One Level · q: Quit'
             )
-            lines.append(f'  {DARK_GRAY}' + '─' * max(10, layout['row_w'] - 2) + f'{RESET}')
+            lines.append(
+                f'  {BOLD}{CYAN}mdamn{RESET} {GRAY}v{VERSION}{RESET}  '
+                f'{DARK_GRAY}│{RESET}  {crumb_str}  '
+                f'{DARK_GRAY}│{RESET}  {GRAY}{nav_help}{RESET}'
+            )
 
-            for r in telemetry['raids']:
-                is_raid_sel = (sel_type == 'raid' and sel_id == r['md'] and active_raid_md is None)
-                if is_raid_sel or active_raid_md == r['md']:
-                    selected_line_idx = len(lines)
-
-                for r_ln in format_raid_lines(r, layout, selected=is_raid_sel, interactive=True):
-                    lines.append(bg_wrap(r_ln))
-
-                if active_raid_md == r['md']:
-                    lines.extend(
-                        render_raid_modal(
-                            r,
-                            layout,
-                            raid_menu_idx,
-                            show_raw_detail=(False if in_approval else show_raw_detail),
-                            show_action_info=show_action_info,
-                            checkpoint_act=checkpoint_act,
-                            checkpoint_btn=checkpoint_btn,
-                            status_msg=status_msg,
-                        )
+            # LEVEL 0: Full Overview (all RAID arrays + Standalone disks)
+            if focus_target is None:
+                n_raids = len(telemetry['raids'])
+                has_stnd = bool(telemetry['standalone'])
+                for r_i, r in enumerate(telemetry['raids']):
+                    c_lines, c_sel_idx = render_raid_card(
+                        r,
+                        layout,
+                        indent='  ',
+                        sel_type=sel_type,
+                        sel_id=sel_id,
+                        interactive=True,
+                        sig=(r_i == n_raids - 1 and not has_stnd),
                     )
+                    if c_sel_idx is not None:
+                        selected_line_idx = len(lines) + c_sel_idx
+                    lines.extend(c_lines)
 
-                if r['disks']:
-                    lines.append(bg_wrap(format_disk_header(layout, '  ')))
-                    for d in r['disks']:
-                        is_d_sel = (sel_type == 'disk' and sel_id == d['dev'] and active_raid_md is None)
-                        is_d_exp = (not in_approval) and (d['dev'] in expanded_disks)
-                        if is_d_sel:
-                            selected_line_idx = len(lines)
-                        lines.append(bg_wrap(format_disk_row(d, layout, selected=is_d_sel, expanded=is_d_exp, interactive=True)))
-                        if is_d_exp:
-                            lines.extend(format_disk_expanded(d, layout))
-                lines.append('')
+                if has_stnd:
+                    s_lines, s_sel_idx = render_standalone_card(
+                        telemetry['standalone'],
+                        layout,
+                        indent='  ',
+                        sel_type=sel_type,
+                        sel_id=sel_id,
+                        interactive=True,
+                    )
+                    if s_sel_idx is not None:
+                        selected_line_idx = len(lines) + s_sel_idx
+                    lines.extend(s_lines)
 
-            if telemetry['standalone']:
-                lines.append(bg_wrap(f'  {MAGENTA}■ Standalone Disks{RESET}'))
-                lines.append(bg_wrap(format_disk_header(layout, '  ')))
-                for d in telemetry['standalone']:
-                    is_d_sel = (sel_type == 'disk' and sel_id == d['dev'] and active_raid_md is None)
-                    is_d_exp = (not in_approval) and (d['dev'] in expanded_disks)
-                    if is_d_sel:
-                        selected_line_idx = len(lines)
-                    lines.append(bg_wrap(format_disk_row(d, layout, selected=is_d_sel, expanded=is_d_exp, interactive=True)))
-                    if is_d_exp:
-                        lines.extend(format_disk_expanded(d, layout))
-                lines.append('')
+            # LEVEL 1 & LEVEL 2: Focused RAID Array (Other cards reduced away!)
+            elif focus_target[0] == 'raid':
+                r_obj = find_raid_obj(telemetry, focus_target[1])
+                if not r_obj:
+                    focus_target = None
+                    l2_state = None
+                    continue
+                l2_act = l2_state[1] if (l2_state and l2_state[0] == 'raid_act') else None
+                f_lines, f_sel_idx = render_focused_raid_view(
+                    r_obj,
+                    layout,
+                    sub_idx=sub_idx,
+                    show_raw_detail=show_raw_detail,
+                    l2_act=l2_act,
+                    checkpoint_btn=checkpoint_btn,
+                    show_action_info=show_action_info,
+                    status_msg=status_msg,
+                    indent='  ',
+                )
+                selected_line_idx = len(lines) + (f_sel_idx or 0)
+                lines.extend(f_lines)
 
-            if status_msg and active_raid_md is None:
+            # LEVEL 1 & LEVEL 2: Focused Physical Drive (Other drives & cards reduced away!)
+            elif focus_target[0] == 'disk':
+                d_obj = find_disk_obj(telemetry, focus_target[1])
+                if not d_obj:
+                    focus_target = None
+                    l2_state = None
+                    continue
+                l2_sub = l2_state[1] if (l2_state and l2_state[0] == 'disk_sub') else None
+                f_lines, f_sel_idx = render_focused_disk_view(
+                    d_obj,
+                    layout,
+                    sub_idx=sub_idx,
+                    show_raw_smart=show_raw_detail,
+                    l2_sub=l2_sub,
+                    checkpoint_btn=checkpoint_btn,
+                    show_action_info=show_action_info,
+                    status_msg=status_msg,
+                    indent='  ',
+                )
+                selected_line_idx = len(lines) + (f_sel_idx or 0)
+                lines.extend(f_lines)
+
+            if status_msg and focus_target is None:
                 ok, msg = status_msg
-                lines.append(bg_wrap(f'  {GREEN if ok else RED}{BOLD}➔ {msg}{RESET}'))
+                lines.append(f'  {GREEN if ok else RED}{BOLD}➔ {msg}{RESET}')
 
             lines.append(
-                bg_wrap(
-                    f'  {GRAY}Last updated: {telemetry["updated_at"]} '
-                    f'(Live RAID scrub telemetry refreshes every 2s · Press R for full SMART rescan){RESET}'
-                )
+                f'  {GRAY}Updated: {telemetry["updated_at"]} '
+                f'(Live 2s sysfs telemetry · Press R for parallel SMART rescan){RESET}'
             )
 
-            # Viewport scrolling if content exceeds terminal height
             avail_rows = max(5, term_rows - 1)
             if selected_line_idx < scroll_offset + 2:
                 scroll_offset = max(0, selected_line_idx - 2)
@@ -1644,146 +2439,200 @@ def run_interactive(telemetry):
             sys.stdout.write(''.join(buf))
             sys.stdout.flush()
 
-            key = read_key(timeout=2.0)
-            if key is None:
+            marker_pos = find_ncrush_marker(visible)
+            key = read_key_pulsed(timeout=2.0, marker_pos=marker_pos, term_size=(term_cols, term_rows))
+            if key is None or key == 'RESIZE':
                 continue
 
             if key == 'CTRL_C':
                 break
 
-            # Inside RAID Action Modal
-            if active_raid_md is not None:
-                r_obj = next((x for x in telemetry['raids'] if x['md'] == active_raid_md), None)
-                if not r_obj:
-                    active_raid_md = None
-                    continue
-
-                # 3-Choice Command Checkpoint: [y] Yes, Execute | [n] No, Cancel | [i] Info & Impact
-                if checkpoint_act is not None:
+            # ==================================================================
+            # LEVEL 2 KEY HANDLING (Bottom of drill-down: L1 reduced away)
+            # ==================================================================
+            if l2_state is not None:
+                if l2_state[0] == 'raid_act':
+                    act_key = l2_state[1]
+                    r_obj   = find_raid_obj(telemetry, focus_target[1])
                     if key in ('LEFT', 'UP', 'h', 'k'):
                         checkpoint_btn = (checkpoint_btn - 1) % 3
                     elif key in ('RIGHT', 'DOWN', 'l', 'j', '\t'):
                         checkpoint_btn = (checkpoint_btn + 1) % 3
                     elif key in ('y', 'Y'):
-                        status_msg = execute_raid_action(checkpoint_act, active_raid_md)
-                        checkpoint_act   = None
-                        show_action_info = False
+                        status_msg = execute_raid_action(act_key, focus_target[1])
+                        l2_state = None
                         refresh_raid_fast(telemetry)
-                    elif key in ('n', 'N', 'ESC', 'BACKSPACE', 'q'):
-                        meta_c = get_raid_action_info(checkpoint_act, r_obj)
-                        status_msg = (False, f"{active_raid_md}: Cancelled '{meta_c['title']}'.")
-                        checkpoint_act   = None
-                        show_action_info = False
+                    elif key in ('n', 'N', 'b', 'B', 'ESC', 'BACKSPACE', 'q'):
+                        l2_state = None
                     elif key in ('i', 'I', '?'):
                         show_action_info = not show_action_info
                     elif key in ('ENTER', 'SPACE'):
                         if checkpoint_btn == 0:
-                            status_msg = execute_raid_action(checkpoint_act, active_raid_md)
-                            checkpoint_act   = None
-                            show_action_info = False
+                            status_msg = execute_raid_action(act_key, focus_target[1])
+                            l2_state = None
                             refresh_raid_fast(telemetry)
                         elif checkpoint_btn == 1:
-                            meta_c = get_raid_action_info(checkpoint_act, r_obj)
-                            status_msg = (False, f"{active_raid_md}: Cancelled '{meta_c['title']}'.")
-                            checkpoint_act   = None
-                            show_action_info = False
+                            l2_state = None
                         else:
                             show_action_info = not show_action_info
                     continue
 
-                opts = build_raid_menu_options(r_obj, show_raw_detail)
-                hotkey_map = {
-                    'p': 'pause',
-                    'r': 'resume',
-                    'f': 'full_check',
-                    'x': 'stop_reset',
-                    'm': 'repair',
-                    '1': 'spd_quiet',
-                    '2': 'spd_normal',
-                    '3': 'spd_turbo',
-                    'd': 'toggle_raw',
-                }
-                if key in ('UP', 'k'):
-                    raid_menu_idx = (raid_menu_idx - 1) % len(opts)
-                elif key in ('DOWN', 'j'):
-                    raid_menu_idx = (raid_menu_idx + 1) % len(opts)
-                elif key in ('ESC', 'BACKSPACE', 'q', 'LEFT'):
-                    active_raid_md   = None
-                    checkpoint_act   = None
-                    show_action_info = False
-                    show_raw_detail  = False
-                elif key in ('i', 'I', '?'):
-                    act_key = opts[raid_menu_idx][0]
-                    if act_key not in ('toggle_raw', 'back'):
-                        checkpoint_act   = act_key
-                        checkpoint_btn   = 2
-                        show_action_info = True
-                        status_msg       = None
-                elif key in ('ENTER', 'SPACE') or key in hotkey_map:
-                    if key in hotkey_map:
-                        act_key = hotkey_map[key]
-                        for idx_o, (k_o, _) in enumerate(opts):
-                            if k_o == act_key:
-                                raid_menu_idx = idx_o
-                                break
+                elif l2_state[0] == 'disk_sub':
+                    sub_type, sub_key, sub_obj = l2_state[1]
+                    d_obj = find_disk_obj(telemetry, focus_target[1])
+                    meta  = get_disk_item_meta(sub_type, sub_key, sub_obj, d_obj)
+                    if not meta.get('is_Executable', False):
+                        # Read-only SMART attribute deep-dive: any Enter/Esc/Backspace/Left returns to L1
+                        if key in ('ENTER', 'SPACE', 'ESC', 'BACKSPACE', 'LEFT', 'b', 'B', 'q', 'n', 'i'):
+                            l2_state = None
+                        continue
                     else:
-                        act_key = opts[raid_menu_idx][0]
+                        if key in ('LEFT', 'UP', 'h', 'k'):
+                            checkpoint_btn = (checkpoint_btn - 1) % 3
+                        elif key in ('RIGHT', 'DOWN', 'l', 'j', '\t'):
+                            checkpoint_btn = (checkpoint_btn + 1) % 3
+                        elif key in ('y', 'Y'):
+                            status_msg = execute_disk_action(sub_key, focus_target[1])
+                            l2_state = None
+                        elif key in ('n', 'N', 'b', 'B', 'ESC', 'BACKSPACE', 'q'):
+                            l2_state = None
+                        elif key in ('i', 'I', '?'):
+                            show_action_info = not show_action_info
+                        elif key in ('ENTER', 'SPACE'):
+                            if checkpoint_btn == 0:
+                                status_msg = execute_disk_action(sub_key, focus_target[1])
+                                l2_state = None
+                            elif checkpoint_btn == 1:
+                                l2_state = None
+                            else:
+                                show_action_info = not show_action_info
+                        continue
 
-                    if act_key == 'toggle_raw':
-                        show_raw_detail = not show_raw_detail
-                    elif act_key == 'back':
-                        active_raid_md   = None
-                        checkpoint_act   = None
-                        show_action_info = False
-                        show_raw_detail  = False
-                    else:
-                        checkpoint_act   = act_key
-                        checkpoint_btn   = 2  # Default focus on [i] Info & Impact for hardware safety
-                        show_action_info = False
-                        status_msg       = None
-                continue
+            # ==================================================================
+            # LEVEL 1 KEY HANDLING (Inside Focused RAID or Focused Drive)
+            # ==================================================================
+            if focus_target is not None:
+                if focus_target[0] == 'raid':
+                    r_obj = find_raid_obj(telemetry, focus_target[1])
+                    opts  = build_raid_menu_options(r_obj, show_raw_detail)
+                    hotkey_map = {
+                        'p': 'pause',
+                        'r': 'resume',
+                        'f': 'full_check',
+                        'x': 'stop_reset',
+                        'm': 'repair',
+                        '1': 'spd_quiet',
+                        '2': 'spd_normal',
+                        '3': 'spd_turbo',
+                        'd': 'toggle_raw',
+                    }
+                    if key in ('UP', 'k'):
+                        sub_idx = (sub_idx - 1) % len(opts)
+                    elif key in ('DOWN', 'j'):
+                        sub_idx = (sub_idx + 1) % len(opts)
+                    elif key in ('ESC', 'BACKSPACE', 'LEFT', 'b', 'B', 'q'):
+                        focus_target    = None
+                        l2_state        = None
+                        show_raw_detail = False
+                        scroll_offset   = 0
+                    elif key in ('ENTER', 'SPACE', 'RIGHT') or key in hotkey_map:
+                        if key in hotkey_map:
+                            act_key = hotkey_map[key]
+                            for idx_o, (k_o, _) in enumerate(opts):
+                                if k_o == act_key:
+                                    sub_idx = idx_o
+                                    break
+                        else:
+                            act_key = opts[sub_idx][0]
 
-            # Main View Key Handling
+                        if act_key == 'toggle_raw':
+                            show_raw_detail = not show_raw_detail
+                        elif act_key == 'back':
+                            focus_target    = None
+                            l2_state        = None
+                            show_raw_detail = False
+                            scroll_offset   = 0
+                        else:
+                            # Drill down to Level 2 (and reduce Level 1 menu away!)
+                            l2_state         = ('raid_act', act_key)
+                            checkpoint_btn   = 2
+                            show_action_info = True
+                            status_msg       = None
+                            scroll_offset    = 0
+                    continue
+
+                elif focus_target[0] == 'disk':
+                    d_obj     = find_disk_obj(telemetry, focus_target[1])
+                    sub_items = get_disk_sub_items(d_obj, show_raw_detail)
+                    hotkey_map = {
+                        's': 'short_test',
+                        'l': 'long_test',
+                        'x': 'abort_test',
+                        'd': 'toggle_raw',
+                    }
+                    if key in ('UP', 'k'):
+                        sub_idx = (sub_idx - 1) % len(sub_items)
+                    elif key in ('DOWN', 'j'):
+                        sub_idx = (sub_idx + 1) % len(sub_items)
+                    elif key in ('ESC', 'BACKSPACE', 'LEFT', 'b', 'B', 'q'):
+                        focus_target    = None
+                        l2_state        = None
+                        show_raw_detail = False
+                        scroll_offset   = 0
+                    elif key in ('ENTER', 'SPACE', 'RIGHT') or key in hotkey_map:
+                        if key in hotkey_map:
+                            target_k = hotkey_map[key]
+                            for idx_s, it_s in enumerate(sub_items):
+                                if it_s[1] == target_k:
+                                    sub_idx = idx_s
+                                    break
+                        chosen = sub_items[sub_idx]
+                        s_type, s_key, s_obj = chosen
+                        if s_key == 'toggle_raw':
+                            show_raw_detail = not show_raw_detail
+                        elif s_key == 'back':
+                            focus_target    = None
+                            l2_state        = None
+                            show_raw_detail = False
+                            scroll_offset   = 0
+                        else:
+                            # Drill down to Level 2 (and reduce Level 1 table/menu away!)
+                            l2_state         = ('disk_sub', chosen)
+                            checkpoint_btn   = 2
+                            show_action_info = True
+                            status_msg       = None
+                            scroll_offset    = 0
+                    continue
+
+            # ==================================================================
+            # LEVEL 0 KEY HANDLING (Overview Table)
+            # ==================================================================
             if key in ('q', 'Q', 'ESC'):
                 break
             elif key in ('UP', 'k'):
                 cursor_idx = (cursor_idx - 1) % len(items)
             elif key in ('DOWN', 'j'):
                 cursor_idx = (cursor_idx + 1) % len(items)
-            elif key in ('ENTER', 'SPACE', 'RIGHT', 'i', 'I'):
-                if sel_type == 'raid':
-                    active_raid_md   = sel_id
-                    raid_menu_idx    = 0
-                    checkpoint_act   = None
-                    show_action_info = False
-                    status_msg       = None
-                elif sel_type == 'disk':
-                    if sel_id in expanded_disks:
-                        expanded_disks.remove(sel_id)
-                    else:
-                        expanded_disks.add(sel_id)
-            elif key == 'LEFT':
-                if sel_type == 'disk' and sel_id in expanded_disks:
-                    expanded_disks.remove(sel_id)
-            elif key in ('a', 'A'):
-                all_disk_ids = [i[1] for i in items if i[0] == 'disk']
-                if len(expanded_disks) == len(all_disk_ids):
-                    expanded_disks.clear()
-                else:
-                    expanded_disks = set(all_disk_ids)
+            elif key in ('ENTER', 'SPACE', 'RIGHT'):
+                # Drill into selected RAID array or physical drive (reducing other cards away!)
+                focus_target    = (sel_type, sel_id)
+                sub_idx         = 0
+                l2_state        = None
+                show_raw_detail = False
+                status_msg      = None
+                scroll_offset   = 0
             elif key == 'r':
                 refresh_raid_fast(telemetry)
                 status_msg = (True, "Refreshed live RAID telemetry.")
             elif key == 'R':
-                sys.stdout.write(f'\033[H\n  {CYAN}{BOLD}Rescanning SMART attributes across all drives...{RESET}\033[J')
+                sys.stdout.write(f'\033[H\n  {CYAN}{BOLD}Rescanning SMART attributes in parallel across all drives...{RESET}\033[J')
                 sys.stdout.flush()
                 telemetry  = collect_full_telemetry()
-                status_msg = (True, "Completed full SMART & RAID hardware rescan.")
+                status_msg = (True, "Completed full parallel SMART & RAID hardware rescan.")
 
     finally:
         cleanup_term()
 
-    # Leave the latest static summary on the terminal screen upon exiting
     render_static(telemetry)
 
 
@@ -1792,11 +2641,11 @@ def run_interactive(telemetry):
 ################################################################################
 
 def print_help():
-    print(f"""{BOLD}{CYAN}mdamn{RESET} {GRAY}v{VERSION} — Linux MDADM & SMART TUI/CLI{RESET}
+    print(f"""{BOLD}{CYAN}mdamn{RESET} {GRAY}v{VERSION} — Linux MDADM & SMART TUI/CLI (ncrush UIUX Progressive Drill-Down){RESET}
 
 Usage:
   mdamn [options]                Launch interactive arrow-key TUI (default in terminal)
-  mdamn --static                 Print static summary and exit (for cron / MOTD scripts)
+  mdamn --static                 Print duf-style static table and exit (for cron / MOTD)
 
 Options:
   -s, --static                   Static non-interactive output (auto-enabled when piped/cron)
@@ -1807,13 +2656,14 @@ Options:
   -h, --help                     Show this help message and exit
   -v, --version                  Show version information and exit
 
-Interactive Controls:
-  ↑ / ↓ (or k / j)               Move selection between MDADM arrays and physical drives
-  Enter / Space                  Open Array Control Menu or Expand SMART Details
-  y / n / i                      Inside Action Checkpoint: Yes (Execute), No (Cancel), (i) Info & Impact
-  a                              Expand / collapse all drive details
-  r / R                          Fast MDADM refresh (r) or full SMART rescan (R)
-  q / Esc                        Quit interactive view
+Progressive Drill-Down Controls:
+  ↑ / ↓ (or k / j)               Move selection at current level
+  Enter / Space / →              Drill down into selected Array, Drive, SMART Attribute, or Action
+                                 (Automatically reduces parent tables/menus so only current focus remains)
+  b / Backspace / Esc / ←        Go back up one level
+  y / n / i                      At Bottom Action Checkpoint: Yes (Execute), No (Back), (i) Info & Impact
+  r / R                          Fast MDADM refresh (r) or full parallel SMART rescan (R)
+  q                              Go back / Quit interactive view
 """)
 
 
@@ -1832,6 +2682,7 @@ def main():
     if '--version' in sys.argv or '-v' in sys.argv:
         print(f"mdamn v{VERSION}")
         sys.exit(0)
+    apply_ncrush_theme()
     if '--help' in sys.argv or '-h' in sys.argv:
         print_help()
         sys.exit(0)
@@ -1839,7 +2690,6 @@ def main():
     check_privileges()
     check_deps()
 
-    # Handle direct CLI RAID action flags if provided
     for flag, fn in (
         ('--pause',      action_pause_check),
         ('--resume',     action_resume_check),
