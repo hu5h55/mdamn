@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [18.1.0] - 2026-12-19
+
+### Changed
+- **`nclear` (VISIBILITY) Audit-Grade Documentation Standard**:
+  - Added `# SPDX-License-Identifier: GPL-3.0-or-later` and a full plain-text Module Header Contract (purpose, Security & Trust Boundaries, and Exit Codes) to `mdamn.py`.
+  - Documented 100% of top-level functions (80/80) with strict plain-text 7-tag contracts (`Input:` with `Parameters:` + `External Sources:`, concrete `Objective:`, `Output:` with `Return:` + `Side Effects:`, and realistic literal `Example Output:`) and 100% of inner helpers/closures (6/6), with zero Sphinx/RST/Markdown markup noise.
+  - Added numbered `# Step N:` phase walkthrough headers inside every long function (>40 lines) and explicit fail-open/fail-closed justification comments inside all 8 broad `except` handlers.
+  - Zero behavioral or logic changes verified against `nclear-check` (100% PASS).
+
+---
+
 ## [18.0.2] - 2026-12-18
 
 ### Fixed

@@ -1,6 +1,6 @@
 # `mdamn`
 
-![Version](https://img.shields.io/badge/version-18.0.2-blue.svg)
+![Version](https://img.shields.io/badge/version-18.1.0-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
