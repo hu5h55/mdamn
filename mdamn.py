@@ -44,7 +44,7 @@ Exit Codes:
 # Version: 18.1.0
 ################################################################################
 
-VERSION = "18.1.0"
+VERSION = "18.2.0"
 
 import os
 import re
@@ -513,13 +513,14 @@ def find_ncrush_marker(visible_lines):
           * Module regex ANSI_RE.
 
     Objective:
-      Locate the 1-based terminal cursor coordinate (row, col) of the last
-      visible '⬡' or '⬢' signature glyph so read_key_pulsed() can animate it
-      with surgical 1-cell cursor writes without redrawing the entire screen.
+      Locate the 1-based terminal cursor coordinate (row, col) of the trailing
+      ncrush box border signature ('─⬡─╯', '─⬢─╯', '-⬡-+', or '-⬢-+') so
+      read_key_pulsed() animates only that single border cell without
+      redrawing the frame or colliding with body/footer glyphs.
 
     Output:
       - Return (tuple[int, int] | None): 1-based (row, col) coordinates of the
-        bottom-most signature glyph, or None if no marker is visible.
+        bottom-most border signature glyph, or None if scrolled off-screen.
       - Side Effects: None (pure function).
 
     Example Output:
@@ -527,12 +528,95 @@ def find_ncrush_marker(visible_lines):
       None      # marker scrolled off-screen
     """
     for r_idx in range(len(visible_lines) - 1, -1, -1):
-        plain = ANSI_RE.sub('', visible_lines[r_idx])
-        for ch in ('⬡', '⬢'):
-            pos = plain.rfind(ch)
-            if pos != -1:
+        plain = ANSI_RE.sub('', visible_lines[r_idx]).rstrip()
+        for suffix in ('─⬡─╯', '─⬢─╯', '-⬡-+', '-⬢-+'):
+            if plain.endswith(suffix):
+                pos = len(plain) - 3
                 return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
     return None
+
+
+def recenter_scroll(sel_line, total_lines, avail_h, cycle_step=0):
+    """
+    Input:
+      - Parameters:
+          * sel_line (int): 0-based line index of the highlighted row inside
+            the rendered screen buffer.
+          * total_lines (int): Total rendered line count.
+          * avail_h (int): Visible terminal viewport height in rows.
+          * cycle_step (int): Consecutive Ctrl+L tap counter (0=center,
+            1=top, 2=bottom, modulo 3).
+      - External Sources: None.
+
+    Objective:
+      Compute the Emacs-style Ctrl+L recenter-top-bottom scroll offset for
+      sel_line, cycling center -> top -> bottom on repeated Ctrl+L presses
+      and clamping strictly within [0, max(0, total_lines - avail_h)].
+
+    Output:
+      - Return (int): Clamped 0-based scroll_offset row index.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      8
+    """
+    max_top = max(0, total_lines - avail_h)
+    mode = cycle_step % 3
+    if mode == 0:
+        target = sel_line - (avail_h // 2)
+    elif mode == 1:
+        target = sel_line - 2
+    else:
+        target = sel_line - avail_h + 4
+    return max(0, min(max_top, target))
+
+
+def render_keymap_help_view(layout, indent='  '):
+    """
+    Input:
+      - Parameters:
+          * layout (dict): Table geometry from compute_layout().
+          * indent (str): Leading indentation spaces (default '  ').
+      - External Sources:
+          * Module theme globals CYAN, YELLOW, WHITE, GRAY, DARK_GRAY, BOLD,
+            RESET.
+
+    Objective:
+      Render the ncrush v1.4.0 boxed Keybindings Reference overlay ('?')
+      summarizing Unix/Emacs/less/Vim navigation controls and mdamn L0/L1/L2
+      RAID & SMART hotkeys.
+
+    Output:
+      - Return (tuple[list[str], int]): (boxed_lines, sel_line_idx).
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ KEYBOARD SHORTCUTS ... │', ..., '  ╰──...⬡─╯'], 0)
+    """
+    inner_w = layout['inner_w']
+    rows = [
+        ('↑ / ↓ · k / j · Ctrl+P / Ctrl+N', 'Move selection cursor one row'),
+        ('v / Ctrl+V / Ctrl+F / PgDn',      'Page down (full visible viewport)'),
+        ('V / Alt+V / Ctrl+B / PgUp',       'Page up (full visible viewport)'),
+        ('d / Ctrl+D · u / Ctrl+U',         'Half-page down / half-page up (L0)'),
+        ('g / Home / < · G / End / >',      'Jump to top / jump to bottom'),
+        ('Ctrl+L',                          'Recenter (center → top → bottom) + clean redraw'),
+        ('Enter / Space / →',               'Drill down (L0→L1→L2)'),
+        ('b / Esc / Backspace / ←',         'Step back one level'),
+        ('r · R',                           'Fast MDADM refresh · Full parallel SMART rescan'),
+        ('? · q / Ctrl+C',                  'Toggle this help overlay · Quit cleanly'),
+    ]
+    lines = [
+        render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent),
+        render_full_span_row(f'{CYAN}{BOLD}KEYBOARD SHORTCUTS{RESET}  {GRAY}— ncrush v1.4.0 Unix / Emacs / less / Vim Keymap{RESET}', inner_w, DARK_GRAY, indent),
+        render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent),
+    ]
+    for keys_s, desc_s in rows:
+        lines.append(render_full_span_row(f'  {YELLOW}{keys_s:<33}{RESET}  {WHITE}{desc_s}{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'{GRAY}Press ?, Esc, Enter, Space, or q to close help.{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, 0
 
 
 def run_with_spinner(label, fn, *args, color=None, clear_screen=False, enabled=True, progress=False, **kwargs):
@@ -4304,18 +4388,19 @@ def _parse_key_from_fd(fd):
           * Raw byte reads from terminal fd via os.read() and select.select().
 
     Objective:
-      Decode a single keystroke or ANSI/VT100 escape sequence from fd into a
-      canonical symbolic token ('UP', 'DOWN', 'LEFT', 'RIGHT', 'PGUP', 'PGDN',
-      'ESC', 'ENTER', 'SPACE', 'BACKSPACE', 'CTRL_C', or the literal UTF-8
-      character). Uses short 40ms/20ms select waits to distinguish a bare ESC
-      press from multi-byte CSI/SS3 arrow/paging sequences.
+      Decode a single keystroke, Unix/Emacs control key, Meta/Alt combo, or
+      ANSI/VT100 escape sequence from fd into a canonical symbolic token
+      ('UP', 'DOWN', 'LEFT', 'RIGHT', 'HOME', 'END', 'PGUP', 'PGDN', 'ALT_V',
+      'ESC', 'ENTER', 'SPACE', 'BACKSPACE', 'CTRL_B', 'CTRL_C', 'CTRL_D',
+      'CTRL_F', 'CTRL_L', 'CTRL_N', 'CTRL_P', 'CTRL_U', 'CTRL_V', or the
+      literal UTF-8 character).
 
     Output:
       - Return (str): Canonical key name or single decoded character.
       - Side Effects: Consumes 1 to 4 bytes from fd.
 
     Example Output:
-      'UP'
+      'CTRL_L'
       'ENTER'
       'q'
     """
@@ -4324,6 +4409,8 @@ def _parse_key_from_fd(fd):
         rlist2, _, _ = select.select([fd], [], [], 0.04)
         if rlist2:
             ch2 = os.read(fd, 1).decode('utf-8', errors='ignore')
+            if ch2 in ('v', 'V'):
+                return 'ALT_V'
             if ch2 in ('[', 'O'):
                 rlist3, _, _ = select.select([fd], [], [], 0.04)
                 if rlist3:
@@ -4332,9 +4419,13 @@ def _parse_key_from_fd(fd):
                     if ch3 == 'B': return 'DOWN'
                     if ch3 == 'C': return 'RIGHT'
                     if ch3 == 'D': return 'LEFT'
-                    if ch3 in ('5', '6'):
+                    if ch3 == 'H': return 'HOME'
+                    if ch3 == 'F': return 'END'
+                    if ch3 in ('1', '4', '5', '6', '7', '8'):
                         if select.select([fd], [], [], 0.02)[0]:
                             os.read(fd, 1)
+                        if ch3 in ('1', '7'): return 'HOME'
+                        if ch3 in ('4', '8'): return 'END'
                         return 'PGUP' if ch3 == '5' else 'PGDN'
         return 'ESC'
     elif ch in ('\r', '\n'):
@@ -4343,8 +4434,24 @@ def _parse_key_from_fd(fd):
         return 'SPACE'
     elif ch in ('\x7f', '\x08'):
         return 'BACKSPACE'
+    elif ch == '\x02':
+        return 'CTRL_B'
     elif ch == '\x03':
         return 'CTRL_C'
+    elif ch == '\x04':
+        return 'CTRL_D'
+    elif ch == '\x06':
+        return 'CTRL_F'
+    elif ch == '\x0c':
+        return 'CTRL_L'
+    elif ch == '\x0e':
+        return 'CTRL_N'
+    elif ch == '\x10':
+        return 'CTRL_P'
+    elif ch == '\x15':
+        return 'CTRL_U'
+    elif ch == '\x16':
+        return 'CTRL_V'
     return ch
 
 
@@ -4557,6 +4664,10 @@ def run_interactive(telemetry):
     status_msg       = None
     cursor_idx       = 0
     scroll_offset    = 0
+    show_help        = False
+    recenter_pending = False
+    recenter_cycle   = 0
+    force_clear      = False
 
     # Step 2: Save original termios attributes and install signal-safe teardown hooks.
     fd = sys.stdin.fileno()
@@ -4618,9 +4729,12 @@ def run_interactive(telemetry):
 
             crumb_str = build_breadcrumb(focus_target, l2_label)
             nav_help = (
-                '↑/↓: Select · Enter: Drill Down · r/R: Refresh · q: Quit'
-                if focus_target is None else
-                '↑/↓: Select · Enter: Drill Down · Backspace/Esc/←: Up One Level · q: Quit'
+                'Press ? / Esc / Enter to close help'
+                if show_help else (
+                    '↑/↓ · v/V: Pg · Enter: Drill Down · r/R: Refresh · ?: Help · q: Quit'
+                    if focus_target is None else
+                    '↑/↓ · v/V: Pg · Enter: Drill Down · Backspace/Esc/←: Up · ?: Help · q: Quit'
+                )
             )
             lines.append(
                 f'  {BOLD}{CYAN}mdamn{RESET} {GRAY}v{VERSION}{RESET}  '
@@ -4628,8 +4742,12 @@ def run_interactive(telemetry):
                 f'{DARK_GRAY}│{RESET}  {GRAY}{nav_help}{RESET}'
             )
 
+            if show_help:
+                h_lines, h_sel = render_keymap_help_view(layout, indent='  ')
+                selected_line_idx = len(lines) + h_sel
+                lines.extend(h_lines)
             # LEVEL 0: Full Overview (all RAID arrays + Standalone disks)
-            if focus_target is None:
+            elif focus_target is None:
                 n_raids = len(telemetry['raids'])
                 has_stnd = bool(telemetry['standalone'])
                 for r_i, r in enumerate(telemetry['raids']):
@@ -4714,15 +4832,22 @@ def run_interactive(telemetry):
 
             # Step 5: Compute viewport scroll window, flush frame, and wait for pulsed input.
             avail_rows = max(5, term_rows - 1)
-            if selected_line_idx < scroll_offset + 2:
-                scroll_offset = max(0, selected_line_idx - 2)
-            elif selected_line_idx >= scroll_offset + avail_rows - 4:
-                scroll_offset = max(0, selected_line_idx - avail_rows + 5)
-            scroll_offset = max(0, min(scroll_offset, max(0, len(lines) - avail_rows)))
+            page_step = max(5, avail_rows - 8)
+            half_step = max(3, page_step // 2)
+            if recenter_pending:
+                scroll_offset = recenter_scroll(selected_line_idx, len(lines), avail_rows, recenter_cycle - 1)
+                recenter_pending = False
+            else:
+                if selected_line_idx < scroll_offset + 2:
+                    scroll_offset = max(0, selected_line_idx - 2)
+                elif selected_line_idx >= scroll_offset + avail_rows - 4:
+                    scroll_offset = max(0, selected_line_idx - avail_rows + 5)
+                scroll_offset = max(0, min(scroll_offset, max(0, len(lines) - avail_rows)))
 
             visible = lines[scroll_offset:scroll_offset + avail_rows]
 
-            buf = ['\033[H']
+            buf = ['\033[2J\033[H' if force_clear else '\033[H']
+            force_clear = False
             for ln in visible:
                 buf.append(f'{ln}\033[K\r\n')
             buf.append('\033[J')
@@ -4736,6 +4861,21 @@ def run_interactive(telemetry):
 
             if key == 'CTRL_C':
                 break
+            if key == 'CTRL_L':
+                recenter_cycle = (recenter_cycle + 1) if recenter_cycle else 1
+                recenter_pending = True
+                force_clear = True
+                continue
+            recenter_cycle = 0
+
+            if show_help:
+                if key in ('?', 'ESC', 'ENTER', 'SPACE', 'q', 'Q', 'b', 'B', 'BACKSPACE'):
+                    show_help = False
+                continue
+
+            if key == '?' and l2_state is None:
+                show_help = True
+                continue
 
             # Step 6: Dispatch Level 2 keystrokes (Hardware Checkpoint or SMART Deep-Dive).
             if l2_state is not None:
@@ -4812,10 +4952,22 @@ def run_interactive(telemetry):
                         '3': 'spd_turbo',
                         'd': 'toggle_raw',
                     }
-                    if key in ('UP', 'k'):
+                    if key in ('UP', 'k', 'CTRL_P'):
                         sub_idx = (sub_idx - 1) % len(opts)
-                    elif key in ('DOWN', 'j'):
+                    elif key in ('DOWN', 'j', 'CTRL_N'):
                         sub_idx = (sub_idx + 1) % len(opts)
+                    elif key in ('PGUP', 'V', 'ALT_V', 'CTRL_B'):
+                        sub_idx = max(0, sub_idx - page_step)
+                    elif key in ('PGDN', 'v', 'CTRL_V', 'CTRL_F'):
+                        sub_idx = min(len(opts) - 1, sub_idx + page_step)
+                    elif key == 'CTRL_U':
+                        sub_idx = max(0, sub_idx - half_step)
+                    elif key == 'CTRL_D':
+                        sub_idx = min(len(opts) - 1, sub_idx + half_step)
+                    elif key in ('HOME', 'g', '<'):
+                        sub_idx = 0
+                    elif key in ('END', 'G', '>'):
+                        sub_idx = len(opts) - 1
                     elif key in ('ESC', 'BACKSPACE', 'LEFT', 'b', 'B', 'q'):
                         focus_target    = None
                         l2_state        = None
@@ -4856,10 +5008,22 @@ def run_interactive(telemetry):
                         'x': 'abort_test',
                         'd': 'toggle_raw',
                     }
-                    if key in ('UP', 'k'):
+                    if key in ('UP', 'k', 'CTRL_P'):
                         sub_idx = (sub_idx - 1) % len(sub_items)
-                    elif key in ('DOWN', 'j'):
+                    elif key in ('DOWN', 'j', 'CTRL_N'):
                         sub_idx = (sub_idx + 1) % len(sub_items)
+                    elif key in ('PGUP', 'V', 'ALT_V', 'CTRL_B'):
+                        sub_idx = max(0, sub_idx - page_step)
+                    elif key in ('PGDN', 'v', 'CTRL_V', 'CTRL_F'):
+                        sub_idx = min(len(sub_items) - 1, sub_idx + page_step)
+                    elif key == 'CTRL_U':
+                        sub_idx = max(0, sub_idx - half_step)
+                    elif key == 'CTRL_D':
+                        sub_idx = min(len(sub_items) - 1, sub_idx + half_step)
+                    elif key in ('HOME', 'g', '<'):
+                        sub_idx = 0
+                    elif key in ('END', 'G', '>'):
+                        sub_idx = len(sub_items) - 1
                     elif key in ('ESC', 'BACKSPACE', 'LEFT', 'b', 'B', 'q'):
                         focus_target    = None
                         l2_state        = None
@@ -4893,10 +5057,22 @@ def run_interactive(telemetry):
             # Step 8: Dispatch Level 0 Overview keystrokes (navigation, drill-in, refresh, quit).
             if key in ('q', 'Q', 'ESC'):
                 break
-            elif key in ('UP', 'k'):
+            elif key in ('UP', 'k', 'CTRL_P'):
                 cursor_idx = (cursor_idx - 1) % len(items)
-            elif key in ('DOWN', 'j'):
+            elif key in ('DOWN', 'j', 'CTRL_N'):
                 cursor_idx = (cursor_idx + 1) % len(items)
+            elif key in ('PGUP', 'V', 'ALT_V', 'CTRL_B'):
+                cursor_idx = max(0, cursor_idx - page_step)
+            elif key in ('PGDN', 'v', 'CTRL_V', 'CTRL_F'):
+                cursor_idx = min(len(items) - 1, cursor_idx + page_step)
+            elif key in ('u', 'CTRL_U'):
+                cursor_idx = max(0, cursor_idx - half_step)
+            elif key in ('d', 'CTRL_D'):
+                cursor_idx = min(len(items) - 1, cursor_idx + half_step)
+            elif key in ('HOME', 'g', '<'):
+                cursor_idx = 0
+            elif key in ('END', 'G', '>'):
+                cursor_idx = len(items) - 1
             elif key in ('ENTER', 'SPACE', 'RIGHT'):
                 # Drill into selected RAID array or physical drive (reducing other cards away!)
                 focus_target    = (sel_type, sel_id)
