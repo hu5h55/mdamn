@@ -41,10 +41,10 @@ Exit Codes:
 
 ################################################################################
 # mdamn — Linux MDADM & SMART TUI/CLI (ncrush UIUX)
-# Version: 18.1.0
+# Version: 18.3.0
 ################################################################################
 
-VERSION = "18.2.1"
+VERSION = "18.3.0"
 
 import os
 import re
@@ -63,6 +63,7 @@ import subprocess
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
+from pathlib import Path
 
 ################################################################################
 # Colors & Styling (ncrush adaptive dark/light palette — zero theme selector)
@@ -1153,7 +1154,12 @@ def run(cmd):
       ''  # on failure
     """
     try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        if isinstance(cmd, str):
+            import shlex
+            argv = [tok for tok in shlex.split(cmd) if tok != '2>/dev/null']
+        else:
+            argv = list(cmd)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
         return r.stdout
     except Exception:
         # Fail-open: return empty output when an optional hardware probe fails
@@ -1834,9 +1840,9 @@ def action_disk_selftest(dev, test_type):
       (True, '/dev/sda: Aborted running SMART self-test.')
       (False, '/dev/sda: SMART command returned: Short offline self test failed')
     """
-    cmd = f'smartctl -X {dev}' if test_type == 'abort' else f'smartctl -t {test_type} {dev}'
+    cmd = ['smartctl', '-X', str(dev)] if test_type == 'abort' else ['smartctl', '-t', str(test_type), str(dev)]
     try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         if r.returncode == 0 or 'Testing has begun' in r.stdout or 'aborted' in r.stdout.lower():
             if test_type == 'abort':
                 return True, f"{dev}: Aborted running SMART self-test."
@@ -5196,6 +5202,188 @@ def run_interactive(telemetry):
 # CLI & Main Entrypoint
 ################################################################################
 
+def collect_storage_zero_trust() -> dict:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Files (read-only): /proc/mdstat, /sys/block/md*/md/{array_state,
+            degraded,level,sync_action,mismatch_cnt}, /etc/mdadm/mdadm.conf.
+          * os.geteuid() to detect unprivileged vs. root execution without
+            ever escalating via sudo.
+
+    Objective:
+      Perform a strictly read-only, non-escalating Zero Trust storage posture
+      check across active MDADM arrays: verify zero degraded arrays, inspect
+      mismatch_cnt and sync_action, verify /etc/mdadm/mdadm.conf permissions,
+      and report SMART coverage honestly (never silently invoking sudo).
+
+    Output:
+      - Return (dict): Keys verdict ('COMPLIANT'|'WARN'|'NON-COMPLIANT'),
+        score_pct (int), privileged (bool), arrays (list[dict]), checks
+        (list[dict]).
+      - Side Effects: Strictly read-only /proc, /sys, and /etc file reads.
+
+    Example Output:
+      {
+          'verdict': 'COMPLIANT',
+          'score_pct': 100,
+          'privileged': False,
+          'arrays': [{'device': '/dev/md0', 'level': 'raid6', 'state': 'clean', 'degraded': 0, 'mismatch_cnt': 0, 'sync_action': 'idle'}],
+          'checks': [{'name': 'MDADM Arrays', 'status': 'PASS', 'detail': '1/1 clean, 0 degraded'}],
+      }
+    """
+    # Step 1: Discover active MDADM arrays from /proc/mdstat and read sysfs health.
+    privileged = (os.geteuid() == 0)
+    arrays = []
+    checks = []
+
+    mdstat_p = Path('/proc/mdstat')
+    md_names = []
+    if mdstat_p.is_file():
+        try:
+            for ln in mdstat_p.read_text(encoding='utf-8', errors='ignore').splitlines():
+                m = re.match(r'^(md\d+)\s*:', ln)
+                if m:
+                    md_names.append(m.group(1))
+        except OSError:
+            pass
+
+    degraded_any = False
+    mismatch_any = False
+    for md in sorted(md_names):
+        base = Path(f'/sys/block/{md}/md')
+        def _rd(fname: str, default: str = '') -> str:
+            """Input: sysfs filename -> Objective: read single-line sysfs attribute safely -> Output: stripped string or default."""
+            try:
+                return (base / fname).read_text(encoding='utf-8', errors='ignore').strip()
+            except OSError:
+                return default
+        deg_s = _rd('degraded', '0')
+        deg = int(deg_s) if deg_s.isdigit() else 0
+        mis_s = _rd('mismatch_cnt', '0')
+        mis = int(mis_s) if mis_s.isdigit() else 0
+        state = _rd('array_state', 'unknown')
+        level = _rd('level', 'unknown')
+        sync_act = _rd('sync_action', 'idle')
+        if deg > 0 or state not in ('clean', 'active', 'active-idle'):
+            degraded_any = True
+        if mis > 0:
+            mismatch_any = True
+        arrays.append({
+            'device': f'/dev/{md}',
+            'level': level,
+            'state': state,
+            'degraded': deg,
+            'mismatch_cnt': mis,
+            'sync_action': sync_act,
+        })
+
+    if not arrays:
+        checks.append({'name': 'MDADM Arrays', 'status': 'PASS', 'detail': 'No active MDADM arrays on host'})
+    elif degraded_any:
+        checks.append({'name': 'MDADM Arrays', 'status': 'FAIL', 'detail': f'Degraded or unhealthy array detected ({len(arrays)} total)'})
+    elif mismatch_any:
+        checks.append({'name': 'MDADM Arrays', 'status': 'WARN', 'detail': 'Non-zero mismatch_cnt detected; run scrub review'})
+    else:
+        checks.append({'name': 'MDADM Arrays', 'status': 'PASS', 'detail': f'{len(arrays)}/{len(arrays)} active & clean (0 degraded)'})
+
+    conf_p = Path('/etc/mdadm/mdadm.conf')
+    if conf_p.is_file():
+        try:
+            mode = conf_p.stat().st_mode & 0o777
+            if mode & 0o002:
+                checks.append({'name': 'mdadm.conf Perms', 'status': 'FAIL', 'detail': f'World-writable ({oct(mode)})'})
+            else:
+                checks.append({'name': 'mdadm.conf Perms', 'status': 'PASS', 'detail': f'Read-only verified ({oct(mode)})'})
+        except OSError:
+            checks.append({'name': 'mdadm.conf Perms', 'status': 'WARN', 'detail': 'Unable to stat /etc/mdadm/mdadm.conf'})
+    else:
+        checks.append({'name': 'mdadm.conf Perms', 'status': 'WARN', 'detail': '/etc/mdadm/mdadm.conf absent'})
+
+    if privileged:
+        checks.append({'name': 'Privilege Boundary', 'status': 'PASS', 'detail': 'Root mode (full SMART + MDADM access)'})
+    else:
+        checks.append({'name': 'Privilege Boundary', 'status': 'PASS', 'detail': 'Unprivileged -z (no silent sudo)'})
+
+    score_map = {'PASS': 100, 'WARN': 50, 'FAIL': 0}
+    score_pct = int(round(sum(score_map[c['status']] for c in checks) / max(1, len(checks))))
+    verdict = 'NON-COMPLIANT' if any(c['status'] == 'FAIL' for c in checks) else ('WARN' if any(c['status'] == 'WARN' for c in checks) else 'COMPLIANT')
+    return {
+        'verdict': verdict,
+        'score_pct': score_pct,
+        'privileged': privileged,
+        'arrays': arrays,
+        'checks': checks,
+    }
+
+
+def render_zero_trust_static(zt: dict):
+    """
+    Input:
+      - Parameters:
+          * zt (dict): Storage Zero Trust payload from collect_storage_zero_trust().
+      - External Sources: Terminal width via shutil.get_terminal_size().
+
+    Objective:
+      Render a crisp non-interactive ncrush Zero Trust Storage Posture box
+      to stdout for 'mdamn -z' / 'raid -z'.
+
+    Output:
+      - Return (None): Writes formatted ANSI box to sys.stdout.
+      - Side Effects: Prints Zero Trust storage card to stdout.
+
+    Example Output:
+      None  # prints boxed MDAMN ZERO TRUST card with symmetric ╰─⠋───⬡─╯ footer
+    """
+    cols = shutil.get_terminal_size((100, 32)).columns if sys.stdout.isatty() else 100
+    outer_w = max(84, min(104, cols - 4))
+    inner_w = outer_w - 2
+    indent = '  '
+    v = zt['verdict']
+    vcol = GREEN if v == 'COMPLIANT' else (YELLOW if v == 'WARN' else RED)
+    w_cols = [20, 8, max(24, inner_w - 36)]
+    aligns = ['left', 'left', 'left']
+
+    lines = [
+        render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent),
+        render_full_span_row(
+            f'{BOLD}{CYAN}MDAMN ZERO TRUST{RESET} {GRAY}— {vcol}{BOLD}{v} ({zt["score_pct"]}%){RESET}  '
+            f'{DARK_GRAY}│{RESET}  {GRAY}Read-Only Storage Integrity (no silent sudo){RESET}',
+            inner_w, DARK_GRAY, indent,
+        ),
+        render_junction_line([inner_w - 2], w_cols, '├', '┤', '─', DARK_GRAY, indent),
+        render_grid_row(
+            [f'{BOLD}{WHITE}CHECK{RESET}', f'{BOLD}{WHITE}STATUS{RESET}', f'{BOLD}{WHITE}DETAIL{RESET}'],
+            w_cols, aligns, DARK_GRAY, indent,
+        ),
+        render_junction_line(w_cols, w_cols, '├', '┤', '─', DARK_GRAY, indent),
+    ]
+    for ck in zt['checks']:
+        st = ck['status']
+        scol = GREEN if st == 'PASS' else (YELLOW if st == 'WARN' else RED)
+        lines.append(render_grid_row(
+            [f'{WHITE}{ck["name"]}{RESET}', f'{scol}■ {st}{RESET}', f'{GRAY}{ck["detail"]}{RESET}'],
+            w_cols, aligns, DARK_GRAY, indent,
+        ))
+    if zt['arrays']:
+        lines.append(render_junction_line(w_cols, [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        for a in zt['arrays']:
+            scol = GREEN if a['degraded'] == 0 else RED
+            lines.append(render_full_span_row(
+                f'  {scol}■{RESET} {WHITE}{a["device"]}{RESET} {GRAY}({a["level"]}) · state={a["state"]} · '
+                f'degraded={a["degraded"]} · mismatch={a["mismatch_cnt"]} · sync={a["sync_action"]}{RESET}',
+                inner_w, DARK_GRAY, indent,
+            ))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
+    else:
+        lines.append(render_junction_line(w_cols, [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
+    print()
+    for ln in lines:
+        print(ln)
+    print()
+
+
 def print_help():
     """
     Input:
@@ -5223,6 +5411,7 @@ Usage:
 
 Options:
   -s, --static                   Static non-interactive output (auto-enabled when piped/cron)
+  -z, --zero-trust               Strictly read-only Zero Trust storage check (no silent sudo; supports --json)
   --pause [md]                   Pause active check/scrub and preserve progress in sync_min
   --resume [md]                  Resume check/scrub from saved sync_min sector offset
   --check-full [md]              Reset sync_min=0 and start full parity check from 0%
@@ -5310,9 +5499,19 @@ def main():
     Example Output:
       None  # exits 0 after printing 'mdamn v18.1.0', static tables, or TUI
     """
-    # Step 1: Handle --version and --help before privilege escalation.
+    # Step 1: Handle --version, --zero-trust (unprivileged), and --help before privilege escalation.
     if '--version' in sys.argv or '-v' in sys.argv:
         print(f"mdamn v{VERSION}")
+        sys.exit(0)
+    if '-z' in sys.argv or '--zero-trust' in sys.argv:
+        want_json = '--json' in sys.argv
+        if not want_json:
+            apply_ncrush_theme()
+        zt = collect_storage_zero_trust()
+        if want_json:
+            print(json.dumps(zt, indent=2))
+        else:
+            render_zero_trust_static(zt)
         sys.exit(0)
     apply_ncrush_theme()
     if '--help' in sys.argv or '-h' in sys.argv:

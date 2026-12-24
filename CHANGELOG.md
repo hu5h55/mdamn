@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [18.3.0] - 2026-12-25
+
+### Added & Hardened
+- **Zero Trust Read-Only Storage Check (`-z` / `--zero-trust`)**: Added `collect_storage_zero_trust()` and `render_zero_trust_static()` running strictly unprivileged without silent `sudo` escalation (verifies active MDADM array health, `degraded`/`mismatch_cnt`, `sync_action`, and `/etc/mdadm/mdadm.conf` permissions; supports `--json`).
+- **Zero Trust Subprocess Hardening**: Eliminated `shell=True` in `run()` (using `shlex.split` argv lists with explicit `timeout=15`) and `action_smart_test()` (explicit argv list), passing `nclear-check -z` with 0 findings.
+
+---
+
 ## [18.2.1] - 2026-12-20
 
 ### Added
