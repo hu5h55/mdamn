@@ -41,10 +41,10 @@ Exit Codes:
 
 ################################################################################
 # mdamn — Linux MDADM & SMART TUI/CLI (ncrush UIUX)
-# Version: 18.3.0
+# Version: 18.3.1
 ################################################################################
 
-VERSION = "18.3.0"
+VERSION = "18.3.1"
 
 import os
 import re
@@ -5337,7 +5337,7 @@ def render_zero_trust_static(zt: dict):
       None  # prints boxed MDAMN ZERO TRUST card with symmetric ╰─⠋───⬡─╯ footer
     """
     cols = shutil.get_terminal_size((100, 32)).columns if sys.stdout.isatty() else 100
-    outer_w = max(84, min(104, cols - 4))
+    outer_w = max(84, cols - 4)
     inner_w = outer_w - 2
     indent = '  '
     v = zt['verdict']

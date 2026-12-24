@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [18.3.1] - 2026-12-25
+
+### Changed
+- **Dynamic Full-Width Layout**: Removed hardcoded `104`-column outer width cap in `render_zero_trust_static()` so `mdamn -z` adapts dynamically to full terminal width.
+
+---
+
 ## [18.3.0] - 2026-12-25
 
 ### Added & Hardened
